@@ -16,6 +16,7 @@ set(LIBRARY_SOURCES
   BoundaryCorrections/Test_Hll.cpp
   BoundaryCorrections/Test_Hlld.cpp
   BoundaryCorrections/Test_HlldKernel.cpp
+  BoundaryCorrections/Test_Hllx.cpp
   BoundaryCorrections/Test_HllxKernel.cpp
   BoundaryCorrections/Test_Rusanov.cpp
   BoundaryCorrections/Test_SpecialRelativisticMhd.cpp
