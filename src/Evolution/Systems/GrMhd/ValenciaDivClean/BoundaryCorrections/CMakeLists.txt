@@ -5,6 +5,8 @@
 spectre_target_sources(
   ${LIBRARY}
   PRIVATE
+  FaceFrame.cpp
+  FaceRoutine.cpp
   Hll.cpp
   Rusanov.cpp
   SpecialRelativisticMhd.cpp
@@ -14,6 +16,8 @@ spectre_target_headers(
   ${LIBRARY}
   INCLUDE_DIRECTORY ${CMAKE_SOURCE_DIR}/src
   HEADERS
+  FaceFrame.hpp
+  FaceRoutine.hpp
   Factory.hpp
   Hll.hpp
   NamespaceDocs.hpp

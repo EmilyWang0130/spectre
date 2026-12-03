@@ -11,6 +11,8 @@ set(LIBRARY_SOURCES
   BoundaryConditions/Test_HydroFreeOutflow.cpp
   BoundaryConditions/Test_Periodic.cpp
   BoundaryConditions/Test_Reflective.cpp
+  BoundaryCorrections/Test_FaceFrame.cpp
+  BoundaryCorrections/Test_FaceRoutine.cpp
   BoundaryCorrections/Test_Hll.cpp
   BoundaryCorrections/Test_Rusanov.cpp
   BoundaryCorrections/Test_SpecialRelativisticMhd.cpp
