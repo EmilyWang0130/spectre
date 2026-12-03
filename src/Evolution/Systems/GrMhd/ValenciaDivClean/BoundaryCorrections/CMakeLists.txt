@@ -10,6 +10,7 @@ spectre_target_sources(
   Hll.cpp
   Hlld.cpp
   HlldKernel.cpp
+  HllxKernel.cpp
   Rusanov.cpp
   SpecialRelativisticMhd.cpp
   )
@@ -24,6 +25,7 @@ spectre_target_headers(
   Hll.hpp
   Hlld.hpp
   HlldKernel.hpp
+  HllxKernel.hpp
   NamespaceDocs.hpp
   Rusanov.hpp
   SpecialRelativisticMhd.hpp
