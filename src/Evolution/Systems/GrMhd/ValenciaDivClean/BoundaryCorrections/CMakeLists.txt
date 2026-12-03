@@ -7,6 +7,7 @@ spectre_target_sources(
   PRIVATE
   Hll.cpp
   Rusanov.cpp
+  SpecialRelativisticMhd.cpp
   )
 
 spectre_target_headers(
@@ -17,4 +18,5 @@ spectre_target_headers(
   Hll.hpp
   NamespaceDocs.hpp
   Rusanov.hpp
+  SpecialRelativisticMhd.hpp
   )

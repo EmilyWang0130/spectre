@@ -13,6 +13,7 @@ set(LIBRARY_SOURCES
   BoundaryConditions/Test_Reflective.cpp
   BoundaryCorrections/Test_Hll.cpp
   BoundaryCorrections/Test_Rusanov.cpp
+  BoundaryCorrections/Test_SpecialRelativisticMhd.cpp
   FiniteDifference/Test_BoundaryConditionGhostData.cpp
   FiniteDifference/Test_MonotonicityPreserving5.cpp
   FiniteDifference/Test_MonotonisedCentral.cpp
