@@ -14,6 +14,7 @@ set(LIBRARY_SOURCES
   BoundaryCorrections/Test_FaceFrame.cpp
   BoundaryCorrections/Test_FaceRoutine.cpp
   BoundaryCorrections/Test_Hll.cpp
+  BoundaryCorrections/Test_Hlld.cpp
   BoundaryCorrections/Test_HlldKernel.cpp
   BoundaryCorrections/Test_Rusanov.cpp
   BoundaryCorrections/Test_SpecialRelativisticMhd.cpp
