@@ -8,6 +8,7 @@ spectre_target_sources(
   FaceFrame.cpp
   FaceRoutine.cpp
   Hll.cpp
+  HlldKernel.cpp
   Rusanov.cpp
   SpecialRelativisticMhd.cpp
   )
@@ -20,6 +21,7 @@ spectre_target_headers(
   FaceRoutine.hpp
   Factory.hpp
   Hll.hpp
+  HlldKernel.hpp
   NamespaceDocs.hpp
   Rusanov.hpp
   SpecialRelativisticMhd.hpp
