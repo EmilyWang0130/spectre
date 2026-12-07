@@ -101,7 +101,12 @@ namespace grmhd::ValenciaDivClean::BoundaryCorrections {
  * the fast-magnetosonic bounds and its normal part the light-speed bounds,
  * split with the frame's normal covector and recombined with its normal
  * vector. Where the frame cannot be built, the whole field takes the
- * light-speed bounds.
+ * light-speed bounds. A side whose rest mass density is at or below
+ * `LightSpeedDensityCutoff` packages the light speeds as both of its pairs of
+ * bounds (see `LargestOutgoingCharSpeed`). Where the face's two pairs of
+ * bounds then agree, as when the two sides share the metric, the split would
+ * change the flux only by round-off: there the whole field takes the
+ * light-speed bounds, and the frame is not built.
  *
  * \note
  * - In the strong form the `dg_boundary_terms` function returns

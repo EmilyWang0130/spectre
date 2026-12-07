@@ -80,33 +80,40 @@ void boundary_terms(
                                   -get(*exterior.fast_ingoing_char_speed));
   const DataVector fast_min = min(0.0, get(*interior.fast_ingoing_char_speed),
                                   -get(*exterior.fast_outgoing_char_speed));
-  const auto hll = [&weak, &num_points](
-                       const DataVector& lambda_max,
-                       const DataVector& lambda_min, const DataVector& u_int,
-                       const DataVector& normal_flux_int,
-                       const DataVector& u_ext,
-                       const DataVector& normal_flux_ext) -> DataVector {
-    DataVector width = lambda_max - lambda_min;
-    for (size_t pt = 0; pt < num_points; ++pt) {
-      width[pt] = std::max(width[pt], minimum_width);
-    }
-    const DataVector product = lambda_max * lambda_min;
-    if (weak) {
-      return (lambda_max * normal_flux_int + lambda_min * normal_flux_ext +
-              product * (u_ext - u_int)) /
-             width;
-    }
-    return (lambda_min * (normal_flux_int + normal_flux_ext) +
-            product * (u_ext - u_int)) /
-           width;
-  };
+  // The width and the product of each pair of bounds, the same for every
+  // variable that takes the pair.
+  DataVector light_width = light_max - light_min;
+  DataVector fast_width = fast_max - fast_min;
+  for (size_t pt = 0; pt < num_points; ++pt) {
+    light_width[pt] = std::max(light_width[pt], minimum_width);
+    fast_width[pt] = std::max(fast_width[pt], minimum_width);
+  }
+  const DataVector light_product = light_max * light_min;
+  const DataVector fast_product = fast_max * fast_min;
+  // The HLL flux between the bounds lambda_max and lambda_min, with their
+  // width and product, written into `result`.
+  const auto hll =
+      [&weak](const gsl::not_null<DataVector*> result,
+              const DataVector& lambda_max, const DataVector& lambda_min,
+              const DataVector& width, const DataVector& product,
+              const DataVector& u_int, const DataVector& normal_flux_int,
+              const DataVector& u_ext, const DataVector& normal_flux_ext) {
+        if (weak) {
+          *result = (lambda_max * normal_flux_int +
+                     lambda_min * normal_flux_ext + product * (u_ext - u_int)) /
+                    width;
+        } else {
+          *result = (lambda_min * (normal_flux_int + normal_flux_ext) +
+                     product * (u_ext - u_int)) /
+                    width;
+        }
+      };
   // The same at one point, with the same arithmetic.
   const auto hll_at = [&weak](const double lambda_max, const double lambda_min,
+                              const double width, const double product,
                               const double u_int, const double normal_flux_int,
                               const double u_ext,
                               const double normal_flux_ext) {
-    const double width = std::max(lambda_max - lambda_min, minimum_width);
-    const double product = lambda_max * lambda_min;
     if (weak) {
       return (lambda_max * normal_flux_int + lambda_min * normal_flux_ext +
               product * (u_ext - u_int)) /
@@ -116,34 +123,34 @@ void boundary_terms(
             product * (u_ext - u_int)) /
            width;
   };
-  get(*boundary_correction_tilde_d) =
-      hll(fast_max, fast_min, get(*interior.tilde_d),
-          get(*interior.normal_dot_flux_tilde_d), get(*exterior.tilde_d),
-          get(*exterior.normal_dot_flux_tilde_d));
-  get(*boundary_correction_tilde_ye) =
-      hll(fast_max, fast_min, get(*interior.tilde_ye),
-          get(*interior.normal_dot_flux_tilde_ye), get(*exterior.tilde_ye),
-          get(*exterior.normal_dot_flux_tilde_ye));
-  get(*boundary_correction_tilde_tau) =
-      hll(fast_max, fast_min, get(*interior.tilde_tau),
-          get(*interior.normal_dot_flux_tilde_tau), get(*exterior.tilde_tau),
-          get(*exterior.normal_dot_flux_tilde_tau));
-  get(*boundary_correction_tilde_phi) =
-      hll(light_max, light_min, get(*interior.tilde_phi),
-          get(*interior.normal_dot_flux_tilde_phi), get(*exterior.tilde_phi),
-          get(*exterior.normal_dot_flux_tilde_phi));
+  hll(make_not_null(&get(*boundary_correction_tilde_d)), fast_max, fast_min,
+      fast_width, fast_product, get(*interior.tilde_d),
+      get(*interior.normal_dot_flux_tilde_d), get(*exterior.tilde_d),
+      get(*exterior.normal_dot_flux_tilde_d));
+  hll(make_not_null(&get(*boundary_correction_tilde_ye)), fast_max, fast_min,
+      fast_width, fast_product, get(*interior.tilde_ye),
+      get(*interior.normal_dot_flux_tilde_ye), get(*exterior.tilde_ye),
+      get(*exterior.normal_dot_flux_tilde_ye));
+  hll(make_not_null(&get(*boundary_correction_tilde_tau)), fast_max, fast_min,
+      fast_width, fast_product, get(*interior.tilde_tau),
+      get(*interior.normal_dot_flux_tilde_tau), get(*exterior.tilde_tau),
+      get(*exterior.normal_dot_flux_tilde_tau));
+  hll(make_not_null(&get(*boundary_correction_tilde_phi)), light_max, light_min,
+      light_width, light_product, get(*interior.tilde_phi),
+      get(*interior.normal_dot_flux_tilde_phi), get(*exterior.tilde_phi),
+      get(*exterior.normal_dot_flux_tilde_phi));
   for (size_t i = 0; i < 3; ++i) {
-    boundary_correction_tilde_s->get(i) =
-        hll(fast_max, fast_min, interior.tilde_s->get(i),
-            interior.normal_dot_flux_tilde_s->get(i), exterior.tilde_s->get(i),
-            exterior.normal_dot_flux_tilde_s->get(i));
+    hll(make_not_null(&boundary_correction_tilde_s->get(i)), fast_max, fast_min,
+        fast_width, fast_product, interior.tilde_s->get(i),
+        interior.normal_dot_flux_tilde_s->get(i), exterior.tilde_s->get(i),
+        exterior.normal_dot_flux_tilde_s->get(i));
     // The whole magnetic field with the light-speed bounds: the flux where
-    // the frame of the face cannot be built. Elsewhere the loop below splits
-    // the field.
-    boundary_correction_tilde_b->get(i) =
-        hll(light_max, light_min, interior.tilde_b->get(i),
-            interior.normal_dot_flux_tilde_b->get(i), exterior.tilde_b->get(i),
-            exterior.normal_dot_flux_tilde_b->get(i));
+    // the frame of the face cannot be built and where the loop below does not
+    // build it. Elsewhere the loop below splits the field.
+    hll(make_not_null(&boundary_correction_tilde_b->get(i)), light_max,
+        light_min, light_width, light_product, interior.tilde_b->get(i),
+        interior.normal_dot_flux_tilde_b->get(i), exterior.tilde_b->get(i),
+        exterior.normal_dot_flux_tilde_b->get(i));
   }
 
   // The kernel, point by point, in the frame of the normal observer. Trial
@@ -151,6 +158,20 @@ void boundary_terms(
   // fail its tests.
   const ScopedFpeState disable_fpes(false);
   for (size_t pt = 0; pt < num_points; ++pt) {
+    // At or below the density cutoff the point keeps the HLL flux of every
+    // variable computed above. A side at those densities packages its light
+    // speeds as both of its pairs of bounds. Where the face's two pairs of
+    // bounds then agree, as when the two sides share the metric, the split of
+    // the field below would change its flux only by round-off: the point
+    // keeps the whole field between the light-speed bounds, and the frame is
+    // not built.
+    const bool below_density_cutoff =
+        get(*interior.rest_mass_density)[pt] <= light_speed_density_cutoff or
+        get(*exterior.rest_mass_density)[pt] <= light_speed_density_cutoff;
+    if (below_density_cutoff and fast_max[pt] == light_max[pt] and
+        fast_min[pt] == light_min[pt]) {
+      continue;
+    }
     const std::optional<FaceFrame> frame = FaceFrame_detail::make_face_frame(
         get(*interior.interface_lapse)[pt], get(*exterior.interface_lapse)[pt],
         get(*interior.interface_shift_plus_mesh_velocity_dot_normal)[pt],
@@ -183,12 +204,13 @@ void boundary_terms(
           contract(normal_covector, flux_int);
       const double normal_flux_normal_b_ext =
           contract(normal_covector, flux_ext);
-      const double normal_part = hll_at(light_max[pt], light_min[pt],
-                                        normal_b_int, normal_flux_normal_b_int,
-                                        normal_b_ext, normal_flux_normal_b_ext);
+      const double normal_part =
+          hll_at(light_max[pt], light_min[pt], light_width[pt],
+                 light_product[pt], normal_b_int, normal_flux_normal_b_int,
+                 normal_b_ext, normal_flux_normal_b_ext);
       for (size_t i = 0; i < 3; ++i) {
         const double transverse_part =
-            hll_at(fast_max[pt], fast_min[pt],
+            hll_at(fast_max[pt], fast_min[pt], fast_width[pt], fast_product[pt],
                    gsl::at(b_int, i) - normal_b_int * gsl::at(normal_vector, i),
                    gsl::at(flux_int, i) -
                        normal_flux_normal_b_int * gsl::at(normal_vector, i),
@@ -198,6 +220,14 @@ void boundary_terms(
         boundary_correction_tilde_b->get(i)[pt] =
             normal_part * gsl::at(normal_vector, i) + transverse_part;
       }
+    }
+
+    // At or below the density cutoff, where the face's two pairs of bounds
+    // differ, the point keeps the HLL flux with the field split. Nothing below
+    // is needed there, so the cutoff is tested before the frame is turned and
+    // the states are transformed into it.
+    if (below_density_cutoff) {
+      continue;
     }
 
     // The face is solved along the unit normal covector that is
@@ -262,10 +292,6 @@ void boundary_terms(
     };
     if (not(is_admissible(left, velocity_left) and
             is_admissible(right, velocity_right))) {
-      continue;
-    }
-    if (get(*left.rest_mass_density)[pt] <= light_speed_density_cutoff or
-        get(*right.rest_mass_density)[pt] <= light_speed_density_cutoff) {
       continue;
     }
     // The solver takes the field B^i = TildeB^i / sqrt(gamma).

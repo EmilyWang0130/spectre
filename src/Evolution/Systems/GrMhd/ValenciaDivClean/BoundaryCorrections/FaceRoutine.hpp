@@ -117,7 +117,11 @@ class Kernel {
  * everything else the fast-magnetosonic bounds. The normal part of the
  * magnetic field is split off with the frame's normal covector and
  * recombined with its normal vector; where the frame cannot be built, the
- * whole field takes the light-speed bounds.
+ * whole field takes the light-speed bounds. Where the rest mass density of a
+ * side is at or below `light_speed_density_cutoff` and the face's two pairs
+ * of bounds agree, as when the two sides share the metric, the split would
+ * change the flux only by round-off: there too the whole field takes the
+ * light-speed bounds, and the frame is not built.
  *
  * The kernel's flux replaces the HLL flux of \f$\tilde{D}\f$,
  * \f$\tilde{\tau}\f$, \f$\tilde{S}_i\f$ and \f$\tilde{B}^i\f$ at the points

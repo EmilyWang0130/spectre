@@ -148,9 +148,11 @@ struct FaceSide {
 };
 
 // Fill a side's geometry and packaged data from its primitive variables, with
-// `orientation` +1 for the interior and -1 for the exterior.
+// `orientation` +1 for the interior and -1 for the exterior, packaged with
+// `light_speed_density_cutoff` as Hll's density cutoff.
 void complete(const gsl::not_null<FaceSide*> side, const Geometry& geometry,
-              const double orientation) {
+              const double orientation,
+              const double light_speed_density_cutoff = 1.0e-12) {
   const auto equation_of_state =
       EquationsOfState::IdealFluid<true>{adiabatic_index}.promote_to_3d_eos();
   get(side->lapse) = geometry.lapse;
@@ -241,10 +243,10 @@ void complete(const gsl::not_null<FaceSide*> side, const Geometry& geometry,
   [&side, &equation_of_state, &tilde_d, &tilde_ye, &tilde_tau, &tilde_s,
    &tilde_b, &tilde_phi, &flux_tilde_d, &flux_tilde_ye, &flux_tilde_tau,
    &flux_tilde_s, &flux_tilde_b, &flux_tilde_phi, &spatial_velocity_one_form,
-   &normal_vector, &mesh_velocity,
-   &normal_dot_mesh_velocity]<typename... PackageTags>(
+   &normal_vector, &mesh_velocity, &normal_dot_mesh_velocity,
+   &light_speed_density_cutoff]<typename... PackageTags>(
       tmpl::list<PackageTags...> /*meta*/) {
-    Hll{1.0e-30, 1.0e-12}.dg_package_data(
+    Hll{1.0e-30, light_speed_density_cutoff}.dg_package_data(
         make_not_null(&get<PackageTags>(side->packaged))..., tilde_d, tilde_ye,
         tilde_tau, tilde_s, tilde_b, tilde_phi, flux_tilde_d, flux_tilde_ye,
         flux_tilde_tau, flux_tilde_s, flux_tilde_b, flux_tilde_phi, side->lapse,
@@ -591,9 +593,38 @@ void test_side_swap(const gsl::not_null<std::mt19937*> generator) {
   }
 }
 
+// Hll's correction `correction` in the weak form at the point `pt` of `face`,
+// with the whole magnetic field between the light-speed bounds.
+std::array<double, 10> with_light_speed_field(std::array<double, 10> correction,
+                                              const Face& face,
+                                              const size_t pt) {
+  using FieldTag = Tags::TildeB<Frame::Inertial>;
+  using FluxTag = ::Tags::NormalDotFlux<FieldTag>;
+  const auto& interior = face.interior.packaged;
+  const auto& exterior = face.exterior.packaged;
+  const double lambda_max =
+      std::max({0.0, get(get<Hll::LargestOutgoingCharSpeed>(interior))[pt],
+                -get(get<Hll::LargestIngoingCharSpeed>(exterior))[pt]});
+  const double lambda_min =
+      std::min({0.0, get(get<Hll::LargestIngoingCharSpeed>(interior))[pt],
+                -get(get<Hll::LargestOutgoingCharSpeed>(exterior))[pt]});
+  for (size_t i = 0; i < 3; ++i) {
+    const double u_int = get<FieldTag>(interior).get(i)[pt];
+    const double u_ext = get<FieldTag>(exterior).get(i)[pt];
+    const double f_int = get<FluxTag>(interior).get(i)[pt];
+    const double f_ext = get<FluxTag>(exterior).get(i)[pt];
+    gsl::at(correction, 6 + i) = (lambda_max * f_int + lambda_min * f_ext +
+                                  lambda_max * lambda_min * (u_ext - u_int)) /
+                                 (lambda_max - lambda_min);
+  }
+  return correction;
+}
+
 // The points that keep the HLL flux: where the kernel's flux is not finite,
-// at or below the density cutoff, and where the frame cannot be built, where
-// the whole magnetic field takes the light-speed bounds.
+// at or below the density cutoff, and where the frame cannot be built. The
+// whole magnetic field takes the light-speed bounds where the frame cannot be
+// built, and at or below the cutoff where the face's two pairs of bounds
+// agree.
 void test_fallbacks(const gsl::not_null<std::mt19937*> generator) {
   for (size_t trial = 0; trial < 20; ++trial) {
     CAPTURE(trial);
@@ -612,6 +643,26 @@ void test_fallbacks(const gsl::not_null<std::mt19937*> generator) {
                     "below the cutoff");
       }
     }
+    // Both sides packaged at or below the cutoff: each side's two pairs of
+    // bounds are its light speeds, so the face's two pairs agree and the
+    // frame is not built.
+    Face packaged_below = face;
+    complete(make_not_null(&packaged_below.interior), packaged_below.geometry,
+             1.0, 10.0);
+    complete(make_not_null(&packaged_below.exterior), packaged_below.geometry,
+             -1.0, 10.0);
+    const Corrections both_below =
+        routine(HllKernel{}, packaged_below.interior, packaged_below.exterior,
+                10.0, dg::Formulation::WeakInertial);
+    const Corrections both_below_hll =
+        hll(packaged_below.interior, packaged_below.exterior,
+            dg::Formulation::WeakInertial);
+    for (size_t pt = 0; pt < num_points; ++pt) {
+      check_close(
+          both_below.at(pt),
+          with_light_speed_field(both_below_hll.at(pt), packaged_below, pt),
+          1.0e-12, "both sides below the cutoff");
+    }
     // A face whose averaged lapse is zero has no frame.
     Face no_frame = face;
     get(no_frame.interior.lapse) = 0.0;
@@ -621,33 +672,10 @@ void test_fallbacks(const gsl::not_null<std::mt19937*> generator) {
                 dg::Formulation::WeakInertial);
     const Corrections expected =
         hll(face.interior, face.exterior, dg::Formulation::WeakInertial);
-    const auto& interior = face.interior.packaged;
-    const auto& exterior = face.exterior.packaged;
     for (size_t pt = 0; pt < num_points; ++pt) {
-      const double lambda_max =
-          std::max({0.0, get(get<Hll::LargestOutgoingCharSpeed>(interior))[pt],
-                    -get(get<Hll::LargestIngoingCharSpeed>(exterior))[pt]});
-      const double lambda_min =
-          std::min({0.0, get(get<Hll::LargestIngoingCharSpeed>(interior))[pt],
-                    -get(get<Hll::LargestOutgoingCharSpeed>(exterior))[pt]});
-      std::array<double, 10> light_speed_field = expected.at(pt);
-      for (size_t i = 0; i < 3; ++i) {
-        const double u_int =
-            get<Tags::TildeB<Frame::Inertial>>(interior).get(i)[pt];
-        const double u_ext =
-            get<Tags::TildeB<Frame::Inertial>>(exterior).get(i)[pt];
-        const double f_int =
-            get<::Tags::NormalDotFlux<Tags::TildeB<Frame::Inertial>>>(interior)
-                .get(i)[pt];
-        const double f_ext =
-            get<::Tags::NormalDotFlux<Tags::TildeB<Frame::Inertial>>>(exterior)
-                .get(i)[pt];
-        gsl::at(light_speed_field, 6 + i) =
-            (lambda_max * f_int + lambda_min * f_ext +
-             lambda_max * lambda_min * (u_ext - u_int)) /
-            (lambda_max - lambda_min);
-      }
-      check_close(result.at(pt), light_speed_field, 1.0e-12, "no frame");
+      check_close(result.at(pt),
+                  with_light_speed_field(expected.at(pt), face, pt), 1.0e-12,
+                  "no frame");
     }
   }
 }
