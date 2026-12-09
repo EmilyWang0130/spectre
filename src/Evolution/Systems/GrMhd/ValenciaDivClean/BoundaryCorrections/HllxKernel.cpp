@@ -846,18 +846,13 @@ srmhd::StateVector field_aligned_flux(
     gsl::at(r_right, k) = ss_right * gsl::at(u_right, k) - gsl::at(f_right, k);
   }
   // The contact speed, the root of the quadratic that lies inside the light
-  // cone
+  // cone, written so that it does not cancel where a is small; there it
+  // tends to the root -c / b of the linear equation.
   const double a = f_hll[2];
   const double b = -(u_hll[2] + f_hll[1]);
   const double c = u_hll[1];
-  double lambda = 0.0;
-  if (std::abs(a) <
-      linear_contact_quadratic * std::max(std::abs(b), 1.0e-300)) {
-    lambda = -c / b;
-  } else {
-    const double discriminant = std::max(b * b - 4.0 * a * c, 0.0);
-    lambda = (-b - std::sqrt(discriminant)) / (2.0 * a);
-  }
+  const double discriminant = std::max(b * b - 4.0 * a * c, 0.0);
+  const double lambda = 2.0 * c / (-b + std::sqrt(discriminant));
   // The pressure at the contact, the mean of what its two sides give
   const double star_pressure =
       0.5 * ((r_left[1] - r_left[2] * lambda) / (ss_left * lambda - 1.0) +

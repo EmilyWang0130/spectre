@@ -539,10 +539,9 @@ void test_field_aligned_branch(const gsl::not_null<std::mt19937*> generator) {
       srmhd::state_and_flux(make_not_null(&left_state),
                             make_not_null(&left_flux), face.left,
                             face.normal_magnetic_field);
-      // The contact speed is the root of a quadratic, computed here and in
-      // the kernel in different translation units, whose rounding (FMA
-      // contraction) differs: 3e-11 of the scale was seen, near a double root.
-      const Approx local_approx = Approx::custom().epsilon(1.0e-10).scale(
+      // The kernel writes the star states differently: about a hundred times
+      // the largest difference found on random faces.
+      const Approx local_approx = Approx::custom().epsilon(5.2e-11).scale(
           largest_magnitude(left_state, left_flux));
       for (size_t i = 0; i < srmhd::number_of_components; ++i) {
         CAPTURE(i);
@@ -954,13 +953,11 @@ void test_clamp() {
 // The tolerances, about a hundred times the largest differences found on
 // 1.4e5 random faces of each family: of the six states and the rotational and
 // contact speeds; of the residuals; of the flux on a ray; of the field-aligned
-// flux; of the seed; of the slow speeds before the clamp. The field-aligned
-// flux agrees to fewer digits where the kernel's root of the quadratic for the
-// contact speed cancels.
+// flux; of the seed; of the slow speeds before the clamp.
 constexpr double seven_wave_state_tolerance = 2.1e-9;
 constexpr double seven_wave_residual_tolerance = 3.0e-9;
 constexpr double seven_wave_flux_tolerance = 1.0e-11;
-constexpr double field_aligned_flux_tolerance = 7.5e-10;
+constexpr double field_aligned_flux_tolerance = 8.7e-12;
 constexpr double seed_tolerance = 1.4e-13;
 constexpr double slow_speed_tolerance = 2.6e-12;
 

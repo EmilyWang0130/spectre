@@ -124,10 +124,6 @@ inline constexpr double fallback_field_aligned_tolerance = 5.0e-2;
 /// five-wave or the seven-wave stage fails, in place of
 /// `field_aligned_pressure_tolerance`.
 inline constexpr double fallback_field_aligned_pressure_tolerance = 1.0e-3;
-/// The quadratic for the contact speed of the field-aligned branch is taken
-/// as linear where its leading coefficient is below this fraction of the
-/// linear one.
-inline constexpr double linear_contact_quadratic = 1.0e-12;
 
 /*!
  * \brief The state of a region of the seven-wave fan,
@@ -392,16 +388,21 @@ bool takes_field_aligned_branch(
  * \f$F(S_n) + (B^n)^2 / 2\f$. Their flux is the HLLC flux of Mignone and
  * Bodo (2005) between the slow speeds
  * \f$\min_{L,R} (v^n - c_s) / (1 - v^n c_s)\f$ and
- * \f$\max_{L,R} (v^n + c_s) / (1 + v^n c_s)\f$, with the contact speed from
+ * \f$\max_{L,R} (v^n + c_s) / (1 + v^n c_s)\f$, with the contact speed the
+ * root inside the light cone of
  *
  * \f{align*}{
  *   F_E^\mathrm{hll} \lambda^2 - (E^\mathrm{hll} + F_{S_n}^\mathrm{hll})
- *   \lambda + S_n^\mathrm{hll} = 0
+ *   \lambda + S_n^\mathrm{hll} = 0,
  * \f}
  *
- * and the pressure at the contact the mean of the values its two sides
- * give. The other components take the HLL flux between the outer speeds
- * `left_speed` and `right_speed`. The states and fluxes are those of
+ * written as \f$\lambda = 2 S_n^\mathrm{hll} / (\beta + \sqrt{\beta^2 - 4
+ * F_E^\mathrm{hll} S_n^\mathrm{hll}})\f$ with
+ * \f$\beta = E^\mathrm{hll} + F_{S_n}^\mathrm{hll}\f$, so that it does not
+ * cancel where \f$F_E^\mathrm{hll}\f$ is small, and the pressure at the
+ * contact the mean of the values its two sides give. The other components
+ * take the HLL flux between the outer speeds `left_speed` and `right_speed`.
+ * The states and fluxes are those of
  * `SpecialRelativisticMhd_detail::StateVector`, with \f$\tau\f$.
  */
 SpecialRelativisticMhd_detail::StateVector field_aligned_flux(
