@@ -9,10 +9,14 @@
 #include <cstddef>
 #include <optional>
 #include <random>
+#include <vector>
 
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/HlldKernel.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/SpecialRelativisticMhd.hpp"
+#include "Framework/Pypp.hpp"
+#include "Framework/SetupLocalPythonEnvironment.hpp"
 #include "Framework/TestHelpers.hpp"
+#include "Helpers/Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/KernelTestHelpers.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Gsl.hpp"
@@ -22,17 +26,14 @@ namespace srmhd = grmhd::ValenciaDivClean::SpecialRelativisticMhd_detail;
 namespace hlld =
     grmhd::ValenciaDivClean::BoundaryCorrections::HlldKernel_detail;
 
-srmhd::PrimitiveState ideal_gas_state(
-    const double rho, const double pressure,
-    const std::array<double, 3>& velocity,
-    const std::array<double, 2>& transverse_magnetic_field,
-    const double adiabatic_index) {
-  const double epsilon = pressure / ((adiabatic_index - 1.0) * rho);
-  return {
-      rho,      epsilon,
-      pressure, adiabatic_index * pressure / (rho * (1.0 + epsilon) + pressure),
-      velocity, transverse_magnetic_field};
-}
+namespace helpers = TestHelpers::grmhd::ValenciaDivClean::BoundaryCorrections;
+using helpers::describe;
+using helpers::Face;
+using helpers::ideal_gas_state;
+using helpers::is_genuine_root;
+using helpers::midpoint_rays;
+using helpers::random_face;
+using helpers::reference_state;
 
 // The left-going Alfven speed of a state along the normal,
 // v_n - (|B^n| / W) / (sqrt(w) W - sign(B^n) b^0), with w = rho h + b^2.
@@ -52,49 +53,6 @@ double left_going_alfven_speed(const srmhd::PrimitiveState& state,
   return v[0] - std::abs(b_n) / lorentz_factor /
                     (std::sqrt(total_enthalpy) * lorentz_factor -
                      sign * lorentz_factor * b_dot_v);
-}
-
-// One face: two states, the normal field they share and the adiabatic index.
-struct Face {
-  srmhd::PrimitiveState left;
-  srmhd::PrimitiveState right;
-  double normal_magnetic_field;
-  double adiabatic_index;
-};
-
-// A random face: a base state with p / rho between 0.01 and 1, speeds up to
-// 0.5 and a field of the order of sqrt(p), and on each side every quantity
-// moved by up to the fraction `jump`.
-Face random_face(const gsl::not_null<std::mt19937*> generator,
-                 const double jump) {
-  std::uniform_real_distribution<double> unit(0.0, 1.0);
-  std::uniform_real_distribution<double> symmetric(-1.0, 1.0);
-  const double adiabatic_index = unit(*generator) < 0.5 ? 4.0 / 3.0 : 5.0 / 3.0;
-  const double rho = std::pow(10.0, -1.0 + 2.0 * unit(*generator));
-  const double pressure = rho * std::pow(10.0, -2.0 + 2.0 * unit(*generator));
-  const double field_scale =
-      std::sqrt(pressure) * (0.3 + 2.0 * unit(*generator));
-  const std::array<double, 3> velocity{{0.5 * symmetric(*generator),
-                                        0.3 * symmetric(*generator),
-                                        0.3 * symmetric(*generator)}};
-  const std::array<double, 2> field{{field_scale * symmetric(*generator),
-                                     field_scale * symmetric(*generator)}};
-  const auto side = [&]() {
-    std::array<double, 3> v = velocity;
-    for (auto& component : v) {
-      component += 0.3 * jump * symmetric(*generator);
-    }
-    std::array<double, 2> b = field;
-    for (auto& component : b) {
-      component += field_scale * jump * symmetric(*generator);
-    }
-    return ideal_gas_state(rho * (1.0 + jump * symmetric(*generator)),
-                           pressure * (1.0 + jump * symmetric(*generator)), v,
-                           b, adiabatic_index);
-  };
-  const double sign = unit(*generator) < 0.5 ? -1.0 : 1.0;
-  return {side(), side(), sign * field_scale * (0.3 + unit(*generator)),
-          adiabatic_index};
 }
 
 // The two input states of a face as the kernel prepares them.
@@ -142,9 +100,10 @@ Setup setup(const Face& face) {
   return result;
 }
 
-// The eight unknowns the paper gives each region, its Eqs. (14) and (15): the
-// state vector and the flux of a region follow from them without an equation
-// of state. `field` holds the normal component first.
+// The eight unknowns that the paper (Mignone, Ugliano and Bodo, MNRAS 393,
+// 1141, 2009) gives each region, its Eqs. (14) and (15): the state vector and
+// the flux of a region follow from them without an equation of state. `field`
+// holds the normal component first.
 struct Region {
   double density;
   std::array<double, 3> velocity;
@@ -383,9 +342,12 @@ void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
 // -1e-12 (B^t)^2 / rho h for any B^n, the iteration stops off the root, and
 // the flux of D reaches 1e-7 of the total pressure, with the sign of B^n.
 // The seed of these faces, the root of the quadratic of the B^n -> 0 limit,
-// is the total pressure minus (B^n)^2: it is the root to round-off where
-// B^n is small, and the seed's and the root's tolerance of the residual,
-// 1e-12, leave up to a few 1e-12 of the total pressure above that.
+// is the total pressure minus (B^n)^2. The iteration accepts a root whose
+// residual is below 1e-12, which leaves the flux off by up to a few 1e-12 of
+// the total pressure; also where B^n is small, since round-off in the
+// residual can turn down a seed that is the root to the last bit. The
+// tolerances are about a hundred times the largest differences found on
+// random states.
 void test_uniform_state_with_field_in_face(
     const gsl::not_null<std::mt19937*> generator) {
   const ScopedFpeState disable_fpes(false);
@@ -413,7 +375,7 @@ void test_uniform_state_with_field_in_face(
                                   make_not_null(&state_flux), state, b_n);
         const Approx local_approx =
             Approx::custom()
-                .epsilon(magnitude <= 1.0e-7 ? 1.0e-13 : 1.0e-11)
+                .epsilon(magnitude <= 1.0e-7 ? 1.6e-11 : 2.8e-10)
                 .scale(total_pressure);
         const auto speeds = srmhd::fast_speed_bounds(state, b_n);
         REQUIRE(speeds.has_value());
@@ -504,13 +466,24 @@ void test_isolated_waves() {
 
 // Without a normal field the fan has three waves and the pressure is the
 // root of the quadratic, Eq. (55): the flux is then that of the HLLC solver
-// with the total pressure, written out here.
-void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator) {
+// with the total pressure, written out here. With a transverse field, the
+// faces where the kernel finds no fan are skipped. Without any field, on
+// faces with jumps of 0.1, the kernel takes the fan on every face, and its
+// flux is the hydrodynamic HLLC flux to round-off.
+void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator,
+                                 const bool zero_transverse_field) {
   const ScopedFpeState disable_fpes(false);
+  CAPTURE(zero_transverse_field);
+  // about a hundred times the largest differences found on random faces
+  const double tolerance = zero_transverse_field ? 3.2e-13 : 3.1e-13;
   size_t fans = 0;
   for (size_t sample = 0; sample < 200; ++sample) {
-    Face face = random_face(generator, 0.2);
+    Face face = random_face(generator, zero_transverse_field ? 0.1 : 0.2);
     face.normal_magnetic_field = 0.0;
+    if (zero_transverse_field) {
+      face.left.transverse_magnetic_field = {{0.0, 0.0}};
+      face.right.transverse_magnetic_field = {{0.0, 0.0}};
+    }
     const Setup s = setup(face);
     const auto u_hll =
         srmhd::hll_state(s.left_state, s.left_flux, s.right_state, s.right_flux,
@@ -528,7 +501,13 @@ void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator) {
                             momentum_flux * energy;
     const double pressure =
         0.5 * (-linear + std::sqrt(square(linear) - 4.0 * constant));
-    const double contact_speed = (momentum_flux - pressure) / energy_flux;
+    // the root of F_E lambda^2 - (E + F_S) lambda + S = 0 inside the light
+    // cone, written so that it does not cancel
+    const double momentum = u_hll[srmhd::normal_momentum_index];
+    const double sum = energy + momentum_flux;
+    const double contact_speed =
+        2.0 * momentum /
+        (sum + std::sqrt(square(sum) - 4.0 * energy_flux * momentum));
     // the state between a fast wave and the contact wave
     const auto star_flux = [&pressure, &contact_speed](
                                const srmhd::StateVector& u,
@@ -558,7 +537,8 @@ void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator) {
       }
       return result;
     };
-    const Approx local_approx = Approx::custom().epsilon(1.0e-5).scale(s.scale);
+    const Approx local_approx =
+        Approx::custom().epsilon(tolerance).scale(s.scale);
     for (const double offset : {-0.01, 0.01}) {
       const double ray_speed = contact_speed + offset;
       if (ray_speed <= s.left_speed or ray_speed >= s.right_speed) {
@@ -568,7 +548,7 @@ void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator) {
       const auto result =
           hlld::hlld_flux(make_not_null(&flux), face.left, face.right, 0.0,
                           face.adiabatic_index, ray_speed);
-      if (result.outcome == hlld::Outcome::Hll) {
+      if (result.outcome == hlld::Outcome::Hll and not zero_transverse_field) {
         continue;
       }
       ++fans;
@@ -586,7 +566,12 @@ void test_vanishing_normal_field(const gsl::not_null<std::mt19937*> generator) {
       }
     }
   }
-  CHECK(fans > 200);
+  if (zero_transverse_field) {
+    // the fan on both rays of every face
+    CHECK(fans == 400);
+  } else {
+    CHECK(fans > 200);
+  }
 }
 
 // The flux as a function of the speed of the ray: beyond the fan it is the
@@ -820,6 +805,524 @@ void test_seed() {
     CHECK(*seed == local_approx(total_pressure));
   }
 }
+
+// The tests against an independent reference,
+// SpecialRelativisticMhdReference.py, called through KernelReference.py: the
+// five-wave fan of the paper derived from its equations without any solver's
+// code. The reference finds no root. It evaluates the fan at a given total
+// pressure, here the kernel's root or a trial pressure near it, with the
+// kernel's outer speeds, so that round-off is the only difference between the
+// two.
+
+// The tolerances, about a hundred times the largest differences found on 1e5
+// random faces of each family: of the states behind the fast waves, the
+// rotational speeds and the field between them; of the contact velocities,
+// the residual and the contact speed; of the flux on a ray; of the seed. At a
+// low plasma beta, where the outer speeds can lie within 1e-4 of the speed of
+// light, the states behind the fast waves follow from small differences of
+// large numbers, and the two codes agree to fewer digits there; so does the
+// gas pressure of the HLL state, small against the field's. The root of the
+// quadratic loses digits where it cancels.
+struct Tolerances {
+  double fast_wave;
+  double contact;
+  double ray_flux;
+  double seed;
+};
+constexpr Tolerances ordinary_tolerances{1.0e-12, 5.0e-12, 4.0e-11, 3.0e-10};
+constexpr Tolerances low_beta_tolerances{7.0e-10, 1.1e-8, 2.0e-11, 1.7e-9};
+
+// The families of random faces: `random_face` at the jumps 0.05 and 0.3, with
+// a field 30 times stronger (a low plasma beta), and with 0.03 times the
+// normal field drawn (so that the seed is the root of the quadratic); and the
+// fewest faces of a family on which the kernel must accept a fan.
+struct Family {
+  const char* name;
+  double jump;
+  double field_factor;
+  double normal_field_factor;
+  Tolerances tolerances;
+  size_t fewest_fans;
+};
+constexpr size_t faces_per_family = 50;
+constexpr std::array<Family, 4> families{
+    {{"jump 0.05", 0.05, 1.0, 1.0, ordinary_tolerances, 45},
+     {"jump 0.3", 0.3, 1.0, 1.0, ordinary_tolerances, 40},
+     {"low beta", 0.3, 30.0, 1.0, low_beta_tolerances, 4},
+     {"small normal field", 0.3, 1.0, 0.03, ordinary_tolerances, 40}}};
+
+// The tolerances of the outer speeds and of the HLL state and flux, about a
+// hundred times the largest differences found on random faces.
+constexpr double outer_speed_tolerance = 3.4e-14;
+constexpr double hll_tolerance = 2.0e-13;
+
+// The trial pressures besides the root, as multiples of the root.
+constexpr std::array<double, 2> trial_pressure_factors{{0.97, 1.03}};
+
+// The fan the kernel accepts at a face, found as `hlld::hlld_flux` finds it,
+// or nothing where `hlld_flux` takes the HLL flux. `from_quadratic` is set
+// where the seed is the root of the quadratic.
+std::optional<hlld::Fan> kernel_root(const gsl::not_null<bool*> from_quadratic,
+                                     const Setup& s, const Face& face) {
+  const double b_n = face.normal_magnetic_field;
+  const auto u_hll =
+      srmhd::hll_state(s.left_state, s.left_flux, s.right_state, s.right_flux,
+                       s.left_speed, s.right_speed);
+  const auto f_hll = srmhd::hll_flux(s.left_state, s.left_flux, s.right_state,
+                                     s.right_flux, s.left_speed, s.right_speed);
+  const auto seed = hlld::seed_pressure(
+      from_quadratic, u_hll, f_hll, b_n, s.left_total_pressure,
+      s.right_total_pressure, face.adiabatic_index);
+  if (not seed.has_value()) {
+    return std::nullopt;
+  }
+  size_t evaluations = 0;
+  auto fan =
+      hlld::find_root(make_not_null(&evaluations), s.left_jump, s.right_jump,
+                      s.left_speed, s.right_speed, b_n, *seed);
+  if (not(fan.has_value() and hlld::fast_wave_states_are_physical(
+                                  *fan, s.left_jump, s.right_jump, s.left_speed,
+                                  s.right_speed, b_n))) {
+    return std::nullopt;
+  }
+  return fan;
+}
+
+// The reference's fan at a total pressure, the first numbers that
+// KernelReference.hlld_fan returns; the fluxes on the rays follow them.
+constexpr size_t reference_fan_size = 46;
+
+struct ReferenceSide {
+  std::array<double, 3> velocity;
+  std::array<double, 2> transverse_magnetic_field;
+  double total_enthalpy_density;
+  double eta;
+  std::array<double, 3> k;
+};
+
+struct ReferenceFan {
+  bool failed;
+  bool degenerate;
+  bool admissible;
+  // each condition 1 or 0, or NaN where the reference leaves it out
+  std::array<double, 12> admissibility;
+  std::array<double, 4> order;
+  std::array<ReferenceSide, 2> sides;
+  double rotational_speed_difference;
+  std::array<double, 2> contact_field;
+  std::array<double, 2> contact_normal_velocity;
+  double residual;
+  double contact_speed;
+};
+
+// The reference's fan at the total pressure `total_pressure` and its flux on
+// each of `rays`.
+std::vector<double> call_reference(const Face& face, const Setup& s,
+                                   const double total_pressure,
+                                   const std::vector<double>& rays) {
+  auto values = pypp::call<std::vector<double>>(
+      "KernelReference", "hlld_fan", reference_state(face.left),
+      reference_state(face.right), face.normal_magnetic_field, s.left_speed,
+      s.right_speed, total_pressure, rays);
+  REQUIRE(values.size() ==
+          reference_fan_size + srmhd::number_of_components * rays.size());
+  return values;
+}
+
+ReferenceFan reference_fan(const std::vector<double>& values) {
+  ReferenceFan result{};
+  result.failed = values[0] != 0.0;
+  if (result.failed) {
+    return result;
+  }
+  result.degenerate = values[1] != 0.0;
+  result.admissible = values[2] != 0.0;
+  size_t next = 3;
+  const auto take = [&values, &next](auto& destination) {
+    for (auto& component : destination) {
+      component = values[next];
+      ++next;
+    }
+  };
+  take(result.admissibility);
+  take(result.order);
+  for (auto& side : result.sides) {
+    take(side.velocity);
+    take(side.transverse_magnetic_field);
+    side.total_enthalpy_density = values[next];
+    side.eta = values[next + 1];
+    next += 2;
+    take(side.k);
+  }
+  result.rotational_speed_difference = values[next];
+  ++next;
+  take(result.contact_field);
+  take(result.contact_normal_velocity);
+  result.residual = values[next];
+  result.contact_speed = values[next + 1];
+  return result;
+}
+
+// The kernel's fan at a trial pressure against the reference's, quantity by
+// quantity: velocities and speeds absolutely, fields relative to the square
+// root of the face's scale, the total enthalpy densities relative to it.
+void check_fan(const hlld::Fan& fan, const ReferenceFan& expected,
+               const double scale, const Tolerances& tolerances) {
+  const Approx speed_approx =
+      Approx::custom().epsilon(tolerances.fast_wave).scale(1.0);
+  const Approx field_approx =
+      Approx::custom().epsilon(tolerances.fast_wave).scale(std::sqrt(scale));
+  const Approx enthalpy_approx =
+      Approx::custom().epsilon(tolerances.fast_wave).scale(scale);
+  CAPTURE(fan.rotational_speed_difference);
+  for (size_t side = 0; side < 2; ++side) {
+    CAPTURE(side);
+    const hlld::FastWaveState& state = side == 0 ? fan.left : fan.right;
+    const ReferenceSide& reference = gsl::at(expected.sides, side);
+    for (size_t i = 0; i < 3; ++i) {
+      CHECK(gsl::at(state.velocity, i) ==
+            speed_approx(gsl::at(reference.velocity, i)));
+      CHECK(gsl::at(state.k, i) == speed_approx(gsl::at(reference.k, i)));
+    }
+    for (size_t i = 0; i < 2; ++i) {
+      CHECK(gsl::at(state.transverse_magnetic_field, i) ==
+            field_approx(gsl::at(reference.transverse_magnetic_field, i)));
+    }
+    CHECK(state.total_enthalpy_density ==
+          enthalpy_approx(reference.total_enthalpy_density));
+    CHECK(state.eta == field_approx(reference.eta));
+  }
+  CHECK(fan.rotational_speed_difference ==
+        speed_approx(expected.rotational_speed_difference));
+  for (size_t t = 0; t < 2; ++t) {
+    CHECK(gsl::at(fan.contact_field, t + 1) ==
+          field_approx(gsl::at(expected.contact_field, t)));
+  }
+  const Approx contact_approx =
+      Approx::custom().epsilon(tolerances.contact).scale(1.0);
+  for (size_t side = 0; side < 2; ++side) {
+    CHECK(gsl::at(fan.contact_normal_velocity, side) ==
+          contact_approx(gsl::at(expected.contact_normal_velocity, side)));
+  }
+  CHECK(fan.residual == contact_approx(expected.residual));
+  CHECK(fan.contact_speed == contact_approx(expected.contact_speed));
+}
+
+// The first steps of the solve from the two states against the reference's:
+// the outer speeds; the HLL state and flux at the kernel's outer speeds; the
+// total pressure of the ideal gas with the HLL state, which the kernel finds
+// where the reference finds any, and which is one of the reference's; and,
+// where the kernel's seed is the root of the quadratic, that root.
+void check_first_steps(const Face& face, const Setup& s,
+                       const double seed_tolerance) {
+  const double b_n = face.normal_magnetic_field;
+  const auto expected = pypp::call<std::vector<double>>(
+      "KernelReference", "hlld_first_steps", reference_state(face.left),
+      reference_state(face.right), b_n, s.left_speed, s.right_speed,
+      face.adiabatic_index);
+  // the outer speeds, the HLL state and flux and the root of the quadratic,
+  // then the total pressures of the ideal gases
+  const size_t gases_offset = 3 + 2 * srmhd::number_of_components;
+  REQUIRE(expected.size() >= gases_offset);
+  const Approx speed_approx =
+      Approx::custom().epsilon(outer_speed_tolerance).scale(1.0);
+  CHECK(s.left_speed == speed_approx(expected[0]));
+  CHECK(s.right_speed == speed_approx(expected[1]));
+  const auto u_hll =
+      srmhd::hll_state(s.left_state, s.left_flux, s.right_state, s.right_flux,
+                       s.left_speed, s.right_speed);
+  const auto f_hll = srmhd::hll_flux(s.left_state, s.left_flux, s.right_state,
+                                     s.right_flux, s.left_speed, s.right_speed);
+  const Approx hll_approx =
+      Approx::custom().epsilon(hll_tolerance).scale(s.scale);
+  for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+    CAPTURE(i);
+    CHECK(gsl::at(u_hll, i) == hll_approx(expected[2 + i]));
+    CHECK(gsl::at(f_hll, i) ==
+          hll_approx(expected[2 + srmhd::number_of_components + i]));
+  }
+  const Approx seed_approx =
+      Approx::custom().epsilon(seed_tolerance).scale(0.0);
+  const auto total_pressure =
+      srmhd::ideal_gas_total_pressure(u_hll, b_n, face.adiabatic_index);
+  CHECK(total_pressure.has_value() == (expected.size() > gases_offset));
+  if (total_pressure.has_value() and expected.size() > gases_offset) {
+    double nearest = expected[gases_offset];
+    for (size_t i = gases_offset + 1; i < expected.size(); ++i) {
+      if (std::abs(expected[i] - *total_pressure) <
+          std::abs(nearest - *total_pressure)) {
+        nearest = expected[i];
+      }
+    }
+    CHECK(*total_pressure == seed_approx(nearest));
+  }
+  bool from_quadratic = false;
+  const auto seed = hlld::seed_pressure(
+      make_not_null(&from_quadratic), u_hll, f_hll, b_n, s.left_total_pressure,
+      s.right_total_pressure, face.adiabatic_index);
+  if (from_quadratic) {
+    const double root = expected[gases_offset - 1];
+    CHECK(seed.has_value() == not std::isnan(root));
+    if (seed.has_value()) {
+      CHECK(*seed == seed_approx(root));
+    }
+  }
+}
+
+// What the assertions on a family count.
+struct FamilyCounts {
+  // the faces where the kernel accepts a fan
+  size_t fans = 0;
+  // the fans compared, at the roots and at the trial pressures
+  size_t trial_pressures = 0;
+  // the rays compared
+  size_t rays = 0;
+  // the trial pressures where only one of the two codes has a fan
+  size_t failure_mismatch = 0;
+  // the roots the reference does not accept, or where its waves are out of
+  // order
+  size_t not_admissible = 0;
+  size_t not_ordered = 0;
+};
+
+// The kernel's fan at its root or at a trial pressure against the
+// reference's. Off the root, a fan the reference does not accept or whose
+// waves are out of order is not compared: its contact velocity can lie next
+// to a pole of Eq. (47), where eta - K.B vanishes and round-off is unbounded.
+void check_trial_pressure(const gsl::not_null<FamilyCounts*> counts,
+                          const hlld::Fan& fan, const ReferenceFan& expected,
+                          const bool is_root, const double scale,
+                          const Tolerances& tolerances) {
+  if (expected.failed != std::isnan(fan.residual)) {
+    ++counts->failure_mismatch;
+  }
+  if (expected.failed or expected.degenerate) {
+    return;
+  }
+  if (not is_root and
+      not(expected.admissible and
+          std::all_of(expected.order.begin(), expected.order.end(),
+                      [](const double flag) { return flag == 1.0; }))) {
+    return;
+  }
+  ++counts->trial_pressures;
+  check_fan(fan, expected, scale, tolerances);
+  if (is_root) {
+    if (not expected.admissible) {
+      ++counts->not_admissible;
+    }
+    if (std::any_of(expected.order.begin(), expected.order.end(),
+                    [](const double flag) { return flag == 0.0; })) {
+      ++counts->not_ordered;
+    }
+  }
+}
+
+// The kernel's flux at its root on each ray against the reference's, which
+// follows the reference's fan in `values`. On every ray `hlld_flux` takes the
+// same root.
+void check_ray_fluxes(const gsl::not_null<FamilyCounts*> counts,
+                      const Face& face, const hlld::Fan& root,
+                      const bool from_quadratic,
+                      const std::vector<double>& rays,
+                      const std::vector<double>& values, const double scale,
+                      const double tolerance) {
+  const Approx flux_approx = Approx::custom().epsilon(tolerance).scale(scale);
+  for (size_t ray = 0; ray < rays.size(); ++ray) {
+    const double ray_speed = rays[ray];
+    CAPTURE(ray_speed);
+    srmhd::StateVector flux{};
+    const auto result = hlld::hlld_flux(make_not_null(&flux), face.left,
+                                        face.right, face.normal_magnetic_field,
+                                        face.adiabatic_index, ray_speed);
+    CHECK(result.outcome == (from_quadratic
+                                 ? hlld::Outcome::FanFromQuadraticSeed
+                                 : hlld::Outcome::FiveWave));
+    CHECK(result.residual == root.residual);
+    ++counts->rays;
+    const size_t offset =
+        reference_fan_size + srmhd::number_of_components * ray;
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(flux, i) == flux_approx(values[offset + i]));
+    }
+  }
+}
+
+// On the faces of a family: the kernel's fan at its root and at the trial
+// pressures against the reference's, and its flux at the root on a ray in
+// each of the four inner regions against the reference's flux on that ray.
+// A spurious root is not compared.
+void test_reference_family(const gsl::not_null<std::mt19937*> generator,
+                           const Family& family) {
+  INFO("family " << family.name);
+  FamilyCounts counts{};
+  for (size_t sample = 0; sample < faces_per_family; ++sample) {
+    Face face = random_face(generator, family.jump, family.field_factor);
+    face.normal_magnetic_field *= family.normal_field_factor;
+    const double b_n = face.normal_magnetic_field;
+    const Setup s = setup(face);
+    {
+      INFO("face " << describe(face));
+      check_first_steps(face, s, family.tolerances.seed);
+    }
+    bool from_quadratic = false;
+    const auto root = kernel_root(make_not_null(&from_quadratic), s, face);
+    if (not root.has_value()) {
+      continue;
+    }
+    ++counts.fans;
+    if (not is_genuine_root(root->rotational_speed_difference, b_n)) {
+      continue;
+    }
+    INFO("face " << describe(face));
+    const std::vector<double> rays = midpoint_rays(std::array<double, 5>{
+        {s.left_speed, root->left.k[0], root->contact_speed, root->right.k[0],
+         s.right_speed}});
+    const auto at_root = call_reference(face, s, root->total_pressure, rays);
+    {
+      const double pressure = root->total_pressure;
+      CAPTURE(pressure);
+      check_trial_pressure(make_not_null(&counts), *root,
+                           reference_fan(at_root), true, s.scale,
+                           family.tolerances);
+    }
+    for (const double factor : trial_pressure_factors) {
+      const double pressure = factor * root->total_pressure;
+      CAPTURE(pressure);
+      check_trial_pressure(
+          make_not_null(&counts),
+          hlld::evaluate_fan(s.left_jump, s.right_jump, s.left_speed,
+                             s.right_speed, b_n, pressure),
+          reference_fan(call_reference(face, s, pressure, {})), false, s.scale,
+          family.tolerances);
+    }
+    check_ray_fluxes(make_not_null(&counts), face, *root, from_quadratic, rays,
+                     at_root, s.scale, family.tolerances.ray_flux);
+  }
+  CHECK(counts.fans >= family.fewest_fans);
+  CHECK(counts.trial_pressures > counts.fans);
+  CHECK(counts.rays > counts.fans);
+  // The two codes agree where the fan has no enthalpy behind a fast wave, and
+  // the reference accepts every root the kernel accepts, its waves in order.
+  CHECK(counts.failure_mismatch == 0);
+  CHECK(counts.not_admissible == 0);
+  CHECK(counts.not_ordered == 0);
+}
+
+// The four shock tubes of Table 1 of the paper, against values from a
+// 30-digit evaluation of the paper's equations in Mathematica, rounded to
+// doubles: the outer speeds, the root, the three inner wave speeds and the
+// flux on the ray w = 0. The root is the only admissible one on each face,
+// at least 13 per cent from any other. The ray of the third lies on the
+// contact, by symmetry; the flux is continuous there.
+void test_shock_tubes() {
+  struct ShockTube {
+    double adiabatic_index;
+    double normal_magnetic_field;
+    std::array<double, 2> rho;
+    std::array<double, 2> pressure;
+    std::array<std::array<double, 3>, 2> velocity;
+    std::array<std::array<double, 2>, 2> field;
+    std::array<double, 2> outer_speeds;
+    double root;
+    std::array<double, 3> wave_speeds;
+    srmhd::StateVector flux;
+  };
+  const std::array<ShockTube, 4> shock_tubes{
+      {{2.0,
+        0.5,
+        {{1.0, 0.125}},
+        {{1.0, 0.1}},
+        {{{{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}}},
+        {{{{1.0, 0.0}}, {{-1.0, 0.0}}}},
+        {{-0.959497222838566, 0.959497222838566}},
+        0.6630526707927568,
+        {{-0.002551403194357129, 0.21776497493120325, 0.37259857290977405}},
+        {{0.24416401511068592, 0.6592413233248713, -0.36728075467317756, 0.0,
+          0.4972698022057531, 0.2497933192683016, 0.0}}},
+       {5.0 / 3.0,
+        2.0,
+        {{1.08, 1.0}},
+        {{0.95, 1.0}},
+        {{{{0.4, 0.3, 0.2}}, {{-0.45, -0.2, 0.2}}}},
+        {{{{0.3, 0.3}}, {{-0.7, 0.5}}}},
+        {{-0.942104479323609, 0.9297132956845625}},
+        6.2481389777192335,
+        {{-0.5620583570789207, -0.04209178050367653, 0.4279261657544587}},
+        {{-0.07185354894345244, 2.570058599963504, 2.218749061298215,
+          -1.2703204822855305, -0.9602162278422235, 0.33783340814366375,
+          -0.4365739731171125}}},
+       {5.0 / 3.0,
+        10.0,
+        {{1.0, 1.0}},
+        {{0.1, 0.1}},
+        {{{{0.999, 0.0, 0.0}}, {{-0.999, 0.0, 0.0}}}},
+        {{{{7.0, 7.0}}, {{-7.0, -7.0}}}},
+        {{-0.9999973145784699, 0.9999973145784699}},
+        1422.781822161568,
+        {{-0.16270640407767784, 0.0, 0.16270640407767784}},
+        {{0.0, 1335.9719378103914, 0.0, 0.0, 0.0, 2.568084465980764,
+          2.568084465980764}}},
+       {5.0 / 3.0,
+        1.0,
+        {{1.0, 0.9}},
+        {{5.0, 5.3}},
+        {{{{0.0, 0.3, 0.4}}, {{0.0, 0.0, 0.0}}}},
+        {{{{6.0, 2.0}}, {{5.0, 2.0}}}},
+        {{-0.9378577711694868, 0.9378577711694868}},
+        21.011627858565,
+        {{-0.1187350046143695, 0.04015409343272974, 0.16484703121488203}},
+        {{0.048386494601070584, 20.08173961691133, -4.814746779747884,
+          -0.5165704723617742, 1.0555860642363548, 0.08544702543784513,
+          -0.17476878700786025}}}}};
+  const double tolerance = 1.0e-10;
+  const Approx speed_approx = Approx::custom().epsilon(tolerance).scale(1.0);
+  for (size_t tube = 0; tube < shock_tubes.size(); ++tube) {
+    CAPTURE(tube);
+    const ShockTube& t = gsl::at(shock_tubes, tube);
+    const Face face{ideal_gas_state(t.rho[0], t.pressure[0], t.velocity[0],
+                                    t.field[0], t.adiabatic_index),
+                    ideal_gas_state(t.rho[1], t.pressure[1], t.velocity[1],
+                                    t.field[1], t.adiabatic_index),
+                    t.normal_magnetic_field, t.adiabatic_index};
+    const Setup s = setup(face);
+    CHECK(s.left_speed == speed_approx(t.outer_speeds[0]));
+    CHECK(s.right_speed == speed_approx(t.outer_speeds[1]));
+    bool from_quadratic = false;
+    const auto root = kernel_root(make_not_null(&from_quadratic), s, face);
+    REQUIRE(root.has_value());
+    CHECK_FALSE(from_quadratic);
+    CHECK(root->total_pressure ==
+          Approx::custom().epsilon(tolerance).scale(0.0)(t.root));
+    CHECK(root->left.k[0] == speed_approx(t.wave_speeds[0]));
+    CHECK(root->contact_speed == speed_approx(t.wave_speeds[1]));
+    CHECK(root->right.k[0] == speed_approx(t.wave_speeds[2]));
+    srmhd::StateVector flux{};
+    const auto result =
+        hlld::hlld_flux(make_not_null(&flux), face.left, face.right,
+                        t.normal_magnetic_field, t.adiabatic_index, 0.0);
+    CHECK(result.outcome == hlld::Outcome::FiveWave);
+    const Approx flux_approx =
+        Approx::custom().epsilon(tolerance).scale(s.scale);
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(flux, i) == flux_approx(gsl::at(t.flux, i)));
+    }
+  }
+}
+
+// The tests against the reference, with a generator of their own.
+void test_against_reference() {
+  const pypp::SetupLocalPythonEnvironment local_python_env{
+      "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections"};
+  const ScopedFpeState disable_fpes(false);
+  MAKE_GENERATOR(generator);
+  for (const Family& family : families) {
+    test_reference_family(make_not_null(&generator), family);
+  }
+  test_shock_tubes();
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.HlldKernel",
@@ -829,8 +1332,10 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.HlldKernel",
   test_uniform_state(make_not_null(&generator));
   test_uniform_state_with_field_in_face(make_not_null(&generator));
   test_isolated_waves();
-  test_vanishing_normal_field(make_not_null(&generator));
+  test_vanishing_normal_field(make_not_null(&generator), false);
+  test_vanishing_normal_field(make_not_null(&generator), true);
   test_ray_dependence(make_not_null(&generator));
   test_fallback();
   test_seed();
+  test_against_reference();
 }
