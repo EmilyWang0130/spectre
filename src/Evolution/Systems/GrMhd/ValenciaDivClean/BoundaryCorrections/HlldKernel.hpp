@@ -186,6 +186,17 @@ bool fast_wave_state(gsl::not_null<FastWaveState*> result,
  * with \f$\varepsilon\f$ = `wave_order_slack`: the six conditions of
  * Eq. (54), two of them with the slack, and the order of each rotational
  * wave and its fast wave. A quantity that is not a number fails its test.
+ *
+ * The residual also vanishes where the two rotational waves coincide,
+ * \f$\Delta K = 0\f$, and the field between them diverges. That root is no
+ * solution, but its two contact conditions sit at their limit there and pass
+ * with the slack, so the kernel can accept it at strong fields and as the
+ * normal field vanishes: on random faces, on about 2 per cent of the fans with
+ * \f$|B^n| \lesssim 2 \times 10^{-6}\f$, whose flux then differs from the
+ * solution's at first order in \f$B^n\f$, and on 13 of \f$10^4\f$ faces with
+ * fields up to 10 at pressures down to \f$10^{-3}\f$, mostly with large
+ * jumps; on none of \f$4 \times 10^5\f$ faces with jumps up to 30 per cent
+ * and plasma betas down to about \f$10^{-3}\f$.
  */
 struct Fan {
   double total_pressure;
