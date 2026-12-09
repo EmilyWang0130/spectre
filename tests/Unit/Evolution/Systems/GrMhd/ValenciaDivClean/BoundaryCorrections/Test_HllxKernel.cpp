@@ -721,7 +721,7 @@ srmhd::PrimitiveState nudged(const srmhd::PrimitiveState& state,
 // averages to the state of the HLL fan between its fast speeds, to the
 // tolerance of the iteration. The fluxes of the other regions follow from
 // the jump conditions by construction. hllx_flux gives the flux of the same
-// fan.
+// fan where its states are physical, and not that fan elsewhere.
 void test_integral_consistency(const gsl::not_null<std::mt19937*> generator) {
   const ScopedFpeState disable_fpes(false);
   size_t converged = 0;
@@ -812,6 +812,10 @@ void test_integral_consistency(const gsl::not_null<std::mt19937*> generator) {
     const auto result =
         hllx::hllx_flux(make_not_null(&flux), face.left, face.right,
                         face.normal_magnetic_field, face.adiabatic_index, 0.0);
+    if (not hllx::states_are_physical(fan, c.normal_magnetic_field)) {
+      CHECK_FALSE(same_fan(result, flux));
+      continue;
+    }
     if (not same_fan(result, flux)) {
       ++other_roots;
       bool found = false;
@@ -1138,6 +1142,9 @@ struct SevenWaveCounts {
   // fails
   size_t seeds_failed = 0;
   size_t converged_failed = 0;
+  // the converged fans that hllx_flux returns (their states physical) and
+  // the reference does not accept
+  size_t not_admissible = 0;
 };
 
 // The seed (p, p, p, B_c, B_c) from the HLLD fan at its root against the
@@ -1281,6 +1288,10 @@ void check_converged_fan(const gsl::not_null<SevenWaveCounts*> counts,
     return;
   }
   check_seven_wave_fan(fan, expected, scale);
+  if (hllx::states_are_physical(fan, c.normal_magnetic_field) and
+      not expected.admissible) {
+    ++counts->not_admissible;
+  }
   double norm = 0.0;
   for (size_t i = 0; i < 7; ++i) {
     norm += square(gsl::at(expected.residual, i) / gsl::at(row, i));
@@ -1327,9 +1338,11 @@ void test_reference_seven_wave_family(
   CHECK(counts.converged >= 12);
   CHECK(counts.moved >= 10);
   CHECK(counts.rays >= 5 * counts.converged);
-  // The reference has a fan wherever the kernel has one.
+  // The reference has a fan wherever the kernel has one, and accepts every fan
+  // the kernel returns.
   CHECK(counts.seeds_failed == 0);
   CHECK(counts.converged_failed == 0);
+  CHECK(counts.not_admissible == 0);
 }
 
 // An isolated slow shock, the exact case that the seven-wave fan reproduces

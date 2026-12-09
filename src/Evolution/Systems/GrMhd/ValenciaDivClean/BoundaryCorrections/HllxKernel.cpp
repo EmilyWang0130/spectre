@@ -400,6 +400,25 @@ bool is_admissible(const SevenWaveFan& fan, const Context& context,
                  fast_rotational_order_slack * (1.0 + std::abs(right_fast));
 }
 
+bool states_are_physical(const SevenWaveFan& fan,
+                         const double normal_magnetic_field) {
+  const double bx = normal_magnetic_field;
+  const std::array<const AuxiliaryState*, 6> states{
+      {&fan.left_fast, &fan.left_rotational, &fan.left_slow, &fan.right_slow,
+       &fan.right_rotational, &fan.right_fast}};
+  // A quantity that is not a number fails.
+  return std::all_of(
+      states.begin(), states.end(), [&bx](const AuxiliaryState* state) {
+        const AuxiliaryState& x = *state;
+        const double v_squared = x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        const double b_dot_v = x[1] * bx + x[2] * x[4] + x[3] * x[5];
+        const double b_squared =
+            (bx * bx + x[4] * x[4] + x[5] * x[5]) * (1.0 - v_squared) +
+            b_dot_v * b_dot_v;
+        return x[7] - 0.5 * b_squared > 0.0 and x[6] - b_squared > 0.0;
+      });
+}
+
 void scales(const gsl::not_null<std::array<double, 7>*> row,
             const gsl::not_null<std::array<double, 7>*> column,
             const gsl::not_null<SevenWaveFan*> fan, const Context& context,
@@ -683,6 +702,9 @@ SevenWaveOutcome solve_seven_wave_fan(
              make_not_null(&newton_steps), local, row, column);
   *steps += newton_steps;
   if (converged) {
+    if (not states_are_physical(fan, local.normal_magnetic_field)) {
+      return SevenWaveOutcome::Failed;
+    }
     *flux = sample_fan(fan, local);
     return SevenWaveOutcome::Converged;
   }
@@ -720,7 +742,8 @@ SevenWaveOutcome solve_seven_wave_fan(
     outcome = s == continuation_steps ? SevenWaveOutcome::Converged
                                       : SevenWaveOutcome::Partial;
   }
-  if (not have_root) {
+  if (not(have_root and
+          states_are_physical(best, context.normal_magnetic_field))) {
     return SevenWaveOutcome::Failed;
   }
   local.left_slow_speed = best_left;

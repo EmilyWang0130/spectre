@@ -51,7 +51,12 @@ class not_null;
  * the face's adiabatic index. They are solved by a damped Newton iteration
  * from the HLLD fan (`newton`), and the flux of the converged fan follows
  * from the jump conditions across the waves between the ray and the input
- * state of its side (`sample_fan`).
+ * state of its side (`sample_fan`). A fan is returned only where it is
+ * admissible (`is_admissible`) and its states are physical
+ * (`states_are_physical`): each of its six states has finite values, a speed
+ * below that of light, a positive density, \f$w_T > p_T\f$, a positive gas
+ * pressure \f$p_T - b^2 / 2\f$ and a positive enthalpy density
+ * \f$w_T - b^2\f$, and its waves are in order.
  *
  * Where the magnetic field is along the normal on both sides, the fast and
  * the rotational waves coincide and the construction degenerates. There the
@@ -259,6 +264,18 @@ bool is_admissible(const SevenWaveFan& fan, const Context& context,
                    const Unknowns& z);
 
 /*!
+ * \brief Whether each of the six states of a fan has a positive gas pressure
+ * \f$p_T - b^2 / 2\f$ and a positive enthalpy density \f$w_T - b^2\f$.
+ *
+ * `solve_seven_wave_fan` returns no fan that fails this test. It is not part
+ * of `is_admissible`, which the seed and every step of the iteration must
+ * pass: the seed is the HLLD fan, whose states next to the contact are not
+ * tested for a positive gas pressure, and an iterate can fail it on the way
+ * to a root that passes.
+ */
+bool states_are_physical(const SevenWaveFan& fan, double normal_magnetic_field);
+
+/*!
  * \brief The scales of the residuals (`row`) and of the unknowns (`column`)
  * from the seed, and the fan at the seed.
  *
@@ -335,9 +352,10 @@ enum class SevenWaveOutcome {
  * the slow speeds are moved from the middles of their intervals,
  * \f$(\lambda_a + \lambda_c) / 2\f$, to those of the context in
  * `continuation_steps` equal steps, each solved by `newton` from the root of
- * the step before; the last root found is kept. `flux` is set unless the
- * outcome is `Failed`. `steps` is increased by the number of Newton steps
- * taken.
+ * the step before; the last root found is kept. A fan whose states are not
+ * physical (`states_are_physical`) is not returned: the outcome is then
+ * `Failed`. `flux` is set unless the outcome is `Failed`. `steps` is
+ * increased by the number of Newton steps taken.
  */
 SevenWaveOutcome solve_seven_wave_fan(
     gsl::not_null<SpecialRelativisticMhd_detail::StateVector*> flux,
