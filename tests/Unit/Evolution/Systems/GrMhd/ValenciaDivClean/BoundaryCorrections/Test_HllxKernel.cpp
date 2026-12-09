@@ -10,11 +10,15 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <vector>
 
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/HlldKernel.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/HllxKernel.hpp"
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/SpecialRelativisticMhd.hpp"
+#include "Framework/Pypp.hpp"
+#include "Framework/SetupLocalPythonEnvironment.hpp"
 #include "Framework/TestHelpers.hpp"
+#include "Helpers/Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/KernelTestHelpers.hpp"
 #include "Utilities/ConstantExpressions.hpp"
 #include "Utilities/ErrorHandling/FloatingPointExceptions.hpp"
 #include "Utilities/Gsl.hpp"
@@ -26,61 +30,14 @@ namespace hlld =
 namespace hllx =
     grmhd::ValenciaDivClean::BoundaryCorrections::HllxKernel_detail;
 
-srmhd::PrimitiveState ideal_gas_state(
-    const double rho, const double pressure,
-    const std::array<double, 3>& velocity,
-    const std::array<double, 2>& transverse_magnetic_field,
-    const double adiabatic_index) {
-  const double epsilon = pressure / ((adiabatic_index - 1.0) * rho);
-  return {
-      rho,      epsilon,
-      pressure, adiabatic_index * pressure / (rho * (1.0 + epsilon) + pressure),
-      velocity, transverse_magnetic_field};
-}
-
-// One face: two states, the normal field they share and the adiabatic index.
-struct Face {
-  srmhd::PrimitiveState left;
-  srmhd::PrimitiveState right;
-  double normal_magnetic_field;
-  double adiabatic_index;
-};
-
-// A random face: a base state with p / rho between 0.01 and 1, speeds up to
-// 0.5 and a field of `field_factor` times sqrt(p) times a number between 0.3
-// and 2.3, and on each side every quantity moved by up to the fraction
-// `jump`.
-Face random_face(const gsl::not_null<std::mt19937*> generator,
-                 const double jump, const double field_factor = 1.0) {
-  std::uniform_real_distribution<double> unit(0.0, 1.0);
-  std::uniform_real_distribution<double> symmetric(-1.0, 1.0);
-  const double adiabatic_index = unit(*generator) < 0.5 ? 4.0 / 3.0 : 5.0 / 3.0;
-  const double rho = std::pow(10.0, -1.0 + 2.0 * unit(*generator));
-  const double pressure = rho * std::pow(10.0, -2.0 + 2.0 * unit(*generator));
-  const double field_scale =
-      field_factor * std::sqrt(pressure) * (0.3 + 2.0 * unit(*generator));
-  const std::array<double, 3> velocity{{0.5 * symmetric(*generator),
-                                        0.3 * symmetric(*generator),
-                                        0.3 * symmetric(*generator)}};
-  const std::array<double, 2> field{{field_scale * symmetric(*generator),
-                                     field_scale * symmetric(*generator)}};
-  const auto side = [&]() {
-    std::array<double, 3> v = velocity;
-    for (auto& component : v) {
-      component += 0.3 * jump * symmetric(*generator);
-    }
-    std::array<double, 2> b = field;
-    for (auto& component : b) {
-      component += field_scale * jump * symmetric(*generator);
-    }
-    return ideal_gas_state(rho * (1.0 + jump * symmetric(*generator)),
-                           pressure * (1.0 + jump * symmetric(*generator)), v,
-                           b, adiabatic_index);
-  };
-  const double sign = unit(*generator) < 0.5 ? -1.0 : 1.0;
-  return {side(), side(), sign * field_scale * (0.3 + unit(*generator)),
-          adiabatic_index};
-}
+namespace helpers = TestHelpers::grmhd::ValenciaDivClean::BoundaryCorrections;
+using helpers::describe;
+using helpers::Face;
+using helpers::ideal_gas_state;
+using helpers::is_genuine_root;
+using helpers::midpoint_rays;
+using helpers::random_face;
+using helpers::reference_state;
 
 double largest_magnitude(const srmhd::StateVector& a,
                          const srmhd::StateVector& b) {
@@ -125,14 +82,16 @@ hllx::AuxiliaryState auxiliary_state(const srmhd::PrimitiveState& primitives,
 
 // What hllx_flux hands the seven-wave stage at a face, built here from the
 // same functions: the context with the slow speeds clamped, the seed, and
-// the speeds of the HLLD fan's rotational waves and contact. Empty where the
-// face does not reach the seven-wave stage.
+// the speeds of the HLLD fan's rotational waves and contact; and the slow
+// speeds before the clamp. Empty where the face does not reach the seven-wave
+// stage.
 struct SevenWaveProblem {
   hllx::Context context;
   hllx::Unknowns seed;
   double left_rotational_speed;
   double contact_speed;
   double right_rotational_speed;
+  std::array<double, 2> unclamped_slow_speeds;
 };
 
 std::optional<SevenWaveProblem> seven_wave_problem(const Face& face,
@@ -209,6 +168,7 @@ std::optional<SevenWaveProblem> seven_wave_problem(const Face& face,
   problem.left_rotational_speed = fan->left.k[0];
   problem.right_rotational_speed = fan->right.k[0];
   problem.contact_speed = fan->contact_speed;
+  problem.unclamped_slow_speeds = {{c.left_slow_speed, c.right_slow_speed}};
   hllx::clamp_slow_speeds(make_not_null(&c.left_slow_speed),
                           make_not_null(&c.right_slow_speed),
                           problem.left_rotational_speed, problem.contact_speed,
@@ -396,6 +356,43 @@ void test_five_wave_part(const gsl::not_null<std::mt19937*> generator) {
   CHECK(outcomes[static_cast<size_t>(hllx::Outcome::FanFromQuadraticSeed)] > 0);
   CHECK(outcomes[static_cast<size_t>(hllx::Outcome::SevenWave)] > 50);
   CHECK(outcomes[static_cast<size_t>(hllx::Outcome::FieldAligned)] > 0);
+}
+
+// Without any field, on faces with jumps of 0.1 (those of the HLLD kernel's
+// test of the vanishing field), HLLx keeps the HLLD fan, whose seed comes
+// from the quadratic: on rays across the fan its flux is hlld::hlld_flux's
+// bit for bit.
+void test_vanishing_field(const gsl::not_null<std::mt19937*> generator) {
+  const ScopedFpeState disable_fpes(false);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  for (size_t sample = 0; sample < 200; ++sample) {
+    CAPTURE(sample);
+    Face face = random_face(generator, 0.1);
+    face.normal_magnetic_field = 0.0;
+    face.left.transverse_magnetic_field = {{0.0, 0.0}};
+    face.right.transverse_magnetic_field = {{0.0, 0.0}};
+    const auto left_bounds = srmhd::fast_speed_bounds(face.left, 0.0);
+    const auto right_bounds = srmhd::fast_speed_bounds(face.right, 0.0);
+    REQUIRE(left_bounds.has_value());
+    REQUIRE(right_bounds.has_value());
+    const double left_speed = std::min((*left_bounds)[0], (*right_bounds)[0]);
+    const double right_speed = std::max((*left_bounds)[1], (*right_bounds)[1]);
+    for (size_t ray = 0; ray < 2; ++ray) {
+      // a ray inside the fan, away from its edges
+      const double ray_speed = left_speed + (right_speed - left_speed) *
+                                                (0.05 + 0.9 * unit(*generator));
+      CAPTURE(ray_speed);
+      srmhd::StateVector flux{};
+      const auto result =
+          hllx::hllx_flux(make_not_null(&flux), face.left, face.right, 0.0,
+                          face.adiabatic_index, ray_speed);
+      srmhd::StateVector hlld_flux{};
+      hlld::hlld_flux(make_not_null(&hlld_flux), face.left, face.right, 0.0,
+                      face.adiabatic_index, ray_speed);
+      CHECK(result.outcome == hllx::Outcome::FanFromQuadraticSeed);
+      CHECK(flux == hlld_flux);
+    }
+  }
 }
 
 // The relativistic HLLC flux of Mignone and Bodo (2005) on the hydrodynamic
@@ -942,19 +939,766 @@ void test_clamp() {
   CHECK(clamped(0.09, 0.11)[0] == approx(0.07));
   CHECK(clamped(0.09, 0.11)[1] == approx(0.125));
 }
+
+// The tests against an independent reference,
+// SpecialRelativisticMhdReference.py, called through KernelReference.py: the
+// seven-wave fan derived from the jump conditions without any solver's code.
+// The reference finds no root and takes the four speeds as given. It is
+// evaluated at the kernel's unknowns with the kernel's speeds, so that
+// round-off is the only difference between the two.
+
+// The tolerances, about a hundred times the largest differences found on
+// 1.4e5 random faces of each family: of the six states and the rotational and
+// contact speeds; of the residuals; of the flux on a ray; of the field-aligned
+// flux; of the seed; of the slow speeds before the clamp. The field-aligned
+// flux agrees to fewer digits where the kernel's root of the quadratic for the
+// contact speed cancels.
+constexpr double seven_wave_state_tolerance = 2.1e-9;
+constexpr double seven_wave_residual_tolerance = 3.0e-9;
+constexpr double seven_wave_flux_tolerance = 1.0e-11;
+constexpr double field_aligned_flux_tolerance = 7.5e-10;
+constexpr double seed_tolerance = 1.4e-13;
+constexpr double slow_speed_tolerance = 2.6e-12;
+
+// The families of random faces, `random_face` at the jumps 0.05 and 0.3.
+struct Family {
+  const char* name;
+  double jump;
+};
+constexpr size_t faces_per_family = 40;
+constexpr std::array<Family, 2> families{
+    {{"jump 0.05", 0.05}, {"jump 0.3", 0.3}}};
+
+// A moved seed is the seed with each unknown moved by up to this fraction.
+constexpr double seed_move = 0.03;
+
+// A moved seed is compared only where each inner front of the reference's fan
+// is at least this fraction of the fan's width away from the normal velocity
+// of the gas on both of its sides. Where a front moves almost with the gas,
+// the jump conditions across it are nearly singular, and round-off in either
+// code is amplified.
+constexpr double front_gap_fraction = 1.0e-3;
+
+// The largest magnitude of the state vectors (with tau) and fluxes of a face.
+double face_scale(const Face& face) {
+  srmhd::StateVector left_state{};
+  srmhd::StateVector left_flux{};
+  srmhd::StateVector right_state{};
+  srmhd::StateVector right_flux{};
+  srmhd::state_and_flux(make_not_null(&left_state), make_not_null(&left_flux),
+                        face.left, face.normal_magnetic_field);
+  srmhd::state_and_flux(make_not_null(&right_state), make_not_null(&right_flux),
+                        face.right, face.normal_magnetic_field);
+  return std::max(largest_magnitude(left_state, left_flux),
+                  largest_magnitude(right_state, right_flux));
+}
+
+// The reference's seven-wave fan at some unknowns, the first numbers that
+// KernelReference.hllx_fan returns; the fluxes on the rays follow them.
+constexpr size_t reference_fan_size = 92;
+
+struct ReferenceSevenWaveFan {
+  bool failed;
+  bool admissible;
+  std::array<double, 32> admissibility;
+  // behind the left fast, rotational and slow fronts, then the right slow,
+  // rotational and fast ones
+  std::array<hllx::AuxiliaryState, 6> states;
+  double left_rotational_speed;
+  double right_rotational_speed;
+  double contact_speed;
+  std::array<double, 7> residual;
+};
+
+// The reference's seven-wave fan at the unknowns `z`, with the speeds of the
+// context, and its flux on each of `rays`.
+std::vector<double> call_reference(const Face& face,
+                                   const hllx::Context& context,
+                                   const hllx::Unknowns& z,
+                                   const std::vector<double>& rays) {
+  auto values = pypp::call<std::vector<double>>(
+      "KernelReference", "hllx_fan", reference_state(face.left),
+      reference_state(face.right), context.normal_magnetic_field,
+      context.left_fast_speed, context.right_fast_speed,
+      context.left_slow_speed, context.right_slow_speed,
+      context.adiabatic_index, z, rays);
+  REQUIRE(values.size() ==
+          reference_fan_size + srmhd::number_of_components * rays.size());
+  return values;
+}
+
+ReferenceSevenWaveFan reference_seven_wave_fan(
+    const std::vector<double>& values) {
+  ReferenceSevenWaveFan result{};
+  result.failed = values[0] != 0.0;
+  if (result.failed) {
+    return result;
+  }
+  result.admissible = values[1] != 0.0;
+  size_t next = 2;
+  const auto take = [&values, &next](auto& destination) {
+    for (auto& component : destination) {
+      component = values[next];
+      ++next;
+    }
+  };
+  take(result.admissibility);
+  for (auto& state : result.states) {
+    take(state);
+  }
+  result.left_rotational_speed = values[next];
+  result.right_rotational_speed = values[next + 1];
+  result.contact_speed = values[next + 2];
+  next += 3;
+  take(result.residual);
+  return result;
+}
+
+// The smallest of the eight distances between an inner front of the
+// reference's fan (the two rotational and the two slow fronts) and the normal
+// velocity of the gas on either side of it.
+double smallest_front_gap(const ReferenceSevenWaveFan& fan,
+                          const hllx::Context& context) {
+  const std::array<double, 4> front_speeds{
+      {fan.left_rotational_speed, context.left_slow_speed,
+       context.right_slow_speed, fan.right_rotational_speed}};
+  // the states on the two sides of each front: behind the left fast,
+  // rotational and slow fronts are states 0, 1 and 2, then 3, 4 and 5
+  const std::array<std::array<size_t, 2>, 4> sides{
+      {{{0, 1}}, {{1, 2}}, {{3, 4}}, {{4, 5}}}};
+  double gap = std::numeric_limits<double>::infinity();
+  for (size_t front = 0; front < 4; ++front) {
+    for (const size_t side : gsl::at(sides, front)) {
+      gap = std::min(gap, std::abs(gsl::at(front_speeds, front) -
+                                   gsl::at(fan.states, side)[1]));
+    }
+  }
+  return gap;
+}
+
+// The kernel's seven-wave fan against the reference's, quantity by quantity:
+// in each of the six states the density, the total enthalpy density and the
+// total pressure relative to the face's scale, the velocity absolutely and the
+// transverse field relative to the square root of the scale; the speeds
+// absolutely; the residuals of the velocity absolutely, of the field relative
+// to the square root of the scale and of the closure relative to the scale.
+void check_seven_wave_fan(const hllx::SevenWaveFan& fan,
+                          const ReferenceSevenWaveFan& expected,
+                          const double scale) {
+  // absolutely, relative to the square root of the scale, relative to it
+  const auto approxes = [&scale](const double tolerance) {
+    return std::array<Approx, 3>{
+        {Approx::custom().epsilon(tolerance).scale(1.0),
+         Approx::custom().epsilon(tolerance).scale(std::sqrt(scale)),
+         Approx::custom().epsilon(tolerance).scale(scale)}};
+  };
+  const auto state_approx = approxes(seven_wave_state_tolerance);
+  const auto residual_approx = approxes(seven_wave_residual_tolerance);
+  // the kind of each component of a state: density, velocity (3), field (2),
+  // total enthalpy density, total pressure; and of each residual: velocity
+  // (3), field (2), closure (2)
+  const std::array<size_t, 8> state_kinds{{2, 0, 0, 0, 1, 1, 2, 2}};
+  const std::array<size_t, 7> residual_kinds{{0, 0, 0, 1, 1, 2, 2}};
+  const std::array<const hllx::AuxiliaryState*, 6> states{
+      {&fan.left_fast, &fan.left_rotational, &fan.left_slow, &fan.right_slow,
+       &fan.right_rotational, &fan.right_fast}};
+  for (size_t region = 0; region < 6; ++region) {
+    CAPTURE(region);
+    const hllx::AuxiliaryState& state = *gsl::at(states, region);
+    const hllx::AuxiliaryState& reference = gsl::at(expected.states, region);
+    for (size_t i = 0; i < 8; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(state, i) == gsl::at(state_approx, gsl::at(state_kinds, i))(
+                                     gsl::at(reference, i)));
+    }
+  }
+  CHECK(fan.left_rotational_speed ==
+        state_approx[0](expected.left_rotational_speed));
+  CHECK(fan.right_rotational_speed ==
+        state_approx[0](expected.right_rotational_speed));
+  CHECK(fan.contact_speed == state_approx[0](expected.contact_speed));
+  for (size_t i = 0; i < 7; ++i) {
+    CAPTURE(i);
+    CHECK(gsl::at(fan.residual, i) ==
+          gsl::at(residual_approx,
+                  gsl::at(residual_kinds, i))(gsl::at(expected.residual, i)));
+  }
+}
+
+// What the assertions on a family count.
+struct SevenWaveCounts {
+  // the faces that reach the seven-wave stage
+  size_t problems = 0;
+  // the moved seeds compared, and the iterations from the seed that converge
+  size_t moved = 0;
+  size_t converged = 0;
+  // the rays compared
+  size_t rays = 0;
+  // the fans at the seed and at the converged unknowns on which the reference
+  // fails
+  size_t seeds_failed = 0;
+  size_t converged_failed = 0;
+};
+
+// The seed (p, p, p, B_c, B_c) from the HLLD fan at its root against the
+// reference's.
+void check_seed(const Face& face, const SevenWaveProblem& problem,
+                const double scale) {
+  const hllx::Context& c = problem.context;
+  const auto expected_seed = pypp::call<std::vector<double>>(
+      "KernelReference", "hllx_seed", reference_state(face.left),
+      reference_state(face.right), face.normal_magnetic_field,
+      c.left_fast_speed, c.right_fast_speed, problem.seed[0]);
+  REQUIRE(expected_seed.size() == 7);
+  for (size_t i = 0; i < 7; ++i) {
+    CAPTURE(i);
+    CHECK(gsl::at(problem.seed, i) ==
+          Approx::custom()
+              .epsilon(seed_tolerance)
+              .scale(i < 3 ? 0.0 : std::sqrt(scale))(expected_seed[i]));
+  }
+}
+
+// The slow speeds of the seven-wave stage before the clamp, the means of the
+// two sides' slow magnetosonic speeds, against the reference's.
+void check_slow_speeds(const Face& face, const SevenWaveProblem& problem) {
+  const auto speeds = pypp::call<std::vector<double>>(
+      "KernelReference", "magnetosonic_speeds", reference_state(face.left),
+      reference_state(face.right), face.normal_magnetic_field);
+  REQUIRE(speeds.size() == 8);
+  const Approx speed_approx =
+      Approx::custom().epsilon(slow_speed_tolerance).scale(1.0);
+  CHECK(problem.unclamped_slow_speeds[0] ==
+        speed_approx(0.5 * (speeds[1] + speeds[5])));
+  CHECK(problem.unclamped_slow_speeds[1] ==
+        speed_approx(0.5 * (speeds[2] + speeds[6])));
+}
+
+// The seven-wave fan at the seed, and at the seed with each unknown moved by
+// `moves`, against the reference's. A moved seed is compared only where the
+// reference accepts the fan and no inner front moves almost with the gas:
+// elsewhere a state can lie next to a singular point of the jump conditions,
+// where round-off is unbounded.
+void check_fans_near_seed(const gsl::not_null<SevenWaveCounts*> counts,
+                          const Face& face, const hllx::Context& c,
+                          const hllx::Unknowns& seed,
+                          const std::array<double, 7>& moves,
+                          const double scale) {
+  {
+    INFO("at the seed");
+    const auto expected =
+        reference_seven_wave_fan(call_reference(face, c, seed, {}));
+    if (expected.failed) {
+      ++counts->seeds_failed;
+    } else {
+      check_seven_wave_fan(hllx::evaluate_fan(seed, c), expected, scale);
+    }
+  }
+  INFO("at the moved seed");
+  hllx::Unknowns z = seed;
+  for (size_t k = 0; k < 7; ++k) {
+    gsl::at(z, k) *= 1.0 + gsl::at(moves, k);
+  }
+  CAPTURE(z);
+  const auto expected =
+      reference_seven_wave_fan(call_reference(face, c, z, {}));
+  if (expected.failed or not expected.admissible or
+      smallest_front_gap(expected, c) <
+          front_gap_fraction * (c.right_fast_speed - c.left_fast_speed)) {
+    return;
+  }
+  ++counts->moved;
+  check_seven_wave_fan(hllx::evaluate_fan(z, c), expected, scale);
+}
+
+// The flux of the converged fan on each ray, from `sample_fan` and, where it
+// takes the seven-wave fan, from `hllx_flux`, against the reference's, which
+// follows the reference's fan in `values`.
+void check_seven_wave_ray_fluxes(const gsl::not_null<SevenWaveCounts*> counts,
+                                 const Face& face, const hllx::Context& c,
+                                 const hllx::SevenWaveFan& fan,
+                                 const std::vector<double>& rays,
+                                 const std::vector<double>& values,
+                                 const double scale) {
+  const Approx flux_approx =
+      Approx::custom().epsilon(seven_wave_flux_tolerance).scale(scale);
+  for (size_t ray = 0; ray < rays.size(); ++ray) {
+    const double ray_speed = rays[ray];
+    CAPTURE(ray_speed);
+    hllx::Context at_ray = c;
+    at_ray.ray_speed = ray_speed;
+    srmhd::StateVector flux = hllx::sample_fan(fan, at_ray);
+    flux[srmhd::energy_index] -= flux[srmhd::density_index];
+    ++counts->rays;
+    const size_t offset =
+        reference_fan_size + srmhd::number_of_components * ray;
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(flux, i) == flux_approx(values[offset + i]));
+    }
+    srmhd::StateVector solver_flux{};
+    const auto result = hllx::hllx_flux(make_not_null(&solver_flux), face.left,
+                                        face.right, face.normal_magnetic_field,
+                                        face.adiabatic_index, ray_speed);
+    if (result.outcome == hllx::Outcome::SevenWave) {
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CAPTURE(i);
+        CHECK(gsl::at(solver_flux, i) == flux_approx(values[offset + i]));
+      }
+    }
+  }
+}
+
+// Where `newton` converges from the seed: the fan there against the
+// reference's; the kernel's root as a root of the reference's equations, to
+// the tolerance of the iteration (the norm of the reference's residuals scaled
+// as the iteration scales its own); and the flux on a ray in each of the six
+// inner regions.
+void check_converged_fan(const gsl::not_null<SevenWaveCounts*> counts,
+                         const Face& face, const hllx::Context& c,
+                         const hllx::Unknowns& seed, const double scale) {
+  std::array<double, 7> row{};
+  std::array<double, 7> column{};
+  hllx::SevenWaveFan fan{};
+  hllx::scales(make_not_null(&row), make_not_null(&column), make_not_null(&fan),
+               c, seed);
+  hllx::Unknowns z = seed;
+  size_t steps = 0;
+  if (not hllx::newton(make_not_null(&z), make_not_null(&fan),
+                       make_not_null(&steps), c, row, column)) {
+    return;
+  }
+  ++counts->converged;
+  INFO("at the converged unknowns");
+  const std::vector<double> rays = midpoint_rays(std::array<double, 7>{
+      {c.left_fast_speed, fan.left_rotational_speed, c.left_slow_speed,
+       fan.contact_speed, c.right_slow_speed, fan.right_rotational_speed,
+       c.right_fast_speed}});
+  const auto values = call_reference(face, c, z, rays);
+  const auto expected = reference_seven_wave_fan(values);
+  if (expected.failed) {
+    ++counts->converged_failed;
+    return;
+  }
+  check_seven_wave_fan(fan, expected, scale);
+  double norm = 0.0;
+  for (size_t i = 0; i < 7; ++i) {
+    norm += square(gsl::at(expected.residual, i) / gsl::at(row, i));
+  }
+  CHECK(std::sqrt(norm) <= 2.0 * hllx::newton_tolerance);
+  check_seven_wave_ray_fluxes(counts, face, c, fan, rays, values, scale);
+}
+
+// On the faces of a family that reach the seven-wave stage: the seed, the
+// fans at the seed, at a moved seed and where the iteration converges, and
+// the flux there. A face whose HLLD root is spurious is not compared.
+void test_reference_seven_wave_family(
+    const gsl::not_null<std::mt19937*> generator, const Family& family) {
+  INFO("family " << family.name);
+  std::uniform_real_distribution<double> symmetric(-1.0, 1.0);
+  SevenWaveCounts counts{};
+  for (size_t sample = 0; sample < faces_per_family; ++sample) {
+    const Face face = random_face(generator, family.jump);
+    // the draw of the moved seed, made on every face
+    std::array<double, 7> moves{};
+    for (double& move : moves) {
+      move = seed_move * symmetric(*generator);
+    }
+    const auto problem = seven_wave_problem(face, 0.0);
+    if (not problem.has_value()) {
+      continue;
+    }
+    ++counts.problems;
+    if (not is_genuine_root(
+            problem->right_rotational_speed - problem->left_rotational_speed,
+            face.normal_magnetic_field)) {
+      continue;
+    }
+    const double scale = face_scale(face);
+    INFO("face " << describe(face));
+    check_slow_speeds(face, *problem);
+    check_seed(face, *problem, scale);
+    check_fans_near_seed(make_not_null(&counts), face, problem->context,
+                         problem->seed, moves, scale);
+    check_converged_fan(make_not_null(&counts), face, problem->context,
+                        problem->seed, scale);
+  }
+  CHECK(counts.problems >= 15);
+  CHECK(counts.converged >= 12);
+  CHECK(counts.moved >= 10);
+  CHECK(counts.rays >= 5 * counts.converged);
+  // The reference has a fan wherever the kernel has one.
+  CHECK(counts.seeds_failed == 0);
+  CHECK(counts.converged_failed == 0);
+}
+
+// An isolated slow shock, the exact case that the seven-wave fan reproduces
+// and the HLLD fan cannot: two states joined by a left-going slow shock of
+// speed s, built from the jump conditions with
+// SpecialRelativisticMhdReference.py in double precision. With its left slow
+// front at s, the right one at the right state's own slow speed and the exact
+// unknowns, the fan is admissible, its residuals vanish, and its flux on each
+// of four rays is that of the state upwind of the shock.
+void test_slow_shock() {
+  const double adiabatic_index = 5.0 / 3.0;
+  const double b_n = 2.0;
+  const double shock_speed = -0.6524728917559833;
+  const Face face{
+      ideal_gas_state(1.0, 1.0, {{0.1, 0.2, 0.0}}, {{0.5, 0.0}},
+                      adiabatic_index),
+      ideal_gas_state(1.2255421093407213, 1.4054670385611048,
+                      {{-0.02560987224581189, 0.09537735743044283, 0.0}},
+                      {{0.26639178822410614, 0.0}}, adiabatic_index),
+      b_n, adiabatic_index};
+  hllx::Context c{};
+  state_and_flux_with_energy(make_not_null(&c.left_state),
+                             make_not_null(&c.left_flux), face.left, b_n);
+  state_and_flux_with_energy(make_not_null(&c.right_state),
+                             make_not_null(&c.right_flux), face.right, b_n);
+  const auto left_bounds = srmhd::fast_speed_bounds(face.left, b_n);
+  const auto right_bounds = srmhd::fast_speed_bounds(face.right, b_n);
+  const auto right_speeds = srmhd::magnetosonic_speeds(face.right, b_n);
+  REQUIRE(left_bounds.has_value());
+  REQUIRE(right_bounds.has_value());
+  REQUIRE(right_speeds.has_value());
+  c.left_fast_speed = std::min((*left_bounds)[0], (*right_bounds)[0]);
+  c.right_fast_speed = std::max((*left_bounds)[1], (*right_bounds)[1]);
+  const Approx speed_approx = Approx::custom().epsilon(1.0e-13).scale(1.0);
+  CHECK(c.left_fast_speed == speed_approx(-0.8583192523242746));
+  CHECK(c.right_fast_speed == speed_approx(0.8900152468311536));
+  CHECK((*right_speeds)[2] == speed_approx(0.6190781082531773));
+  for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+    gsl::at(c.left_jump, i) =
+        c.left_fast_speed * gsl::at(c.left_state, i) - gsl::at(c.left_flux, i);
+    gsl::at(c.right_jump, i) = c.right_fast_speed * gsl::at(c.right_state, i) -
+                               gsl::at(c.right_flux, i);
+  }
+  c.left_slow_speed = shock_speed;
+  c.right_slow_speed = 0.6190781082531773;
+  c.normal_magnetic_field = b_n;
+  c.adiabatic_index = adiabatic_index;
+  // the total pressures ahead of and behind the shock, the field ahead of it
+  // and behind it
+  const hllx::Unknowns z{{3.0637499999999998, 3.4214310005465682,
+                          3.4214310005465682, 0.5, 0.0, 0.26639178822410614,
+                          0.0}};
+  const hllx::SevenWaveFan fan = hllx::evaluate_fan(z, c);
+  CHECK(hllx::is_admissible(fan, c, z));
+  const double scale = face_scale(face);
+  for (size_t i = 0; i < 7; ++i) {
+    CAPTURE(i);
+    const double residual_scale =
+        i < 3 ? 1.0 : (i < 5 ? std::sqrt(scale) : scale);
+    CHECK(gsl::at(fan.residual, i) ==
+          Approx::custom().epsilon(1.0e-13).scale(residual_scale)(0.0));
+  }
+  srmhd::StateVector left_state{};
+  srmhd::StateVector left_flux{};
+  srmhd::StateVector right_state{};
+  srmhd::StateVector right_flux{};
+  srmhd::state_and_flux(make_not_null(&left_state), make_not_null(&left_flux),
+                        face.left, b_n);
+  srmhd::state_and_flux(make_not_null(&right_state), make_not_null(&right_flux),
+                        face.right, b_n);
+  const Approx flux_approx = Approx::custom().epsilon(1.0e-13).scale(scale);
+  double hlld_error = 0.0;
+  for (const double ray_speed :
+       {c.left_fast_speed + 1.0e-3, shock_speed - 1.0e-3, shock_speed + 1.0e-3,
+        c.right_fast_speed - 1.0e-3}) {
+    CAPTURE(ray_speed);
+    c.ray_speed = ray_speed;
+    srmhd::StateVector flux = hllx::sample_fan(fan, c);
+    flux[srmhd::energy_index] -= flux[srmhd::density_index];
+    const bool upwind_left = ray_speed < shock_speed;
+    const srmhd::StateVector upwind =
+        srmhd::flux_on_ray(upwind_left ? left_state : right_state,
+                           upwind_left ? left_flux : right_flux, ray_speed);
+    srmhd::StateVector hlld_flux{};
+    hlld::hlld_flux(make_not_null(&hlld_flux), face.left, face.right, b_n,
+                    adiabatic_index, ray_speed);
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(flux, i) == flux_approx(gsl::at(upwind, i)));
+      hlld_error = std::max(
+          hlld_error,
+          std::abs(gsl::at(hlld_flux, i) - gsl::at(upwind, i)) / scale);
+    }
+  }
+  // the test discriminates: the HLLD fan does not reproduce the shock
+  CAPTURE(hlld_error);
+  CHECK(hlld_error > 1.0e-3);
+}
+
+// Five faces whose seven-wave fan was evaluated exactly, at 30 digits in
+// Mathematica from the two states and the kernel's outer and slow speeds: one
+// admissible root on each, the ray w = 0 in a different region of the fan on
+// each, and on two of them a slow speed set by the clamp. From the two states
+// alone, as `hllx_flux` solves them: the outer and slow speeds, the HLLD root,
+// the seven unknowns where the iteration ends, the rotational and contact
+// speeds, and the flux of `hllx_flux` on w = 0, from the seven-wave fan.
+void test_exact_faces() {
+  struct ExactFace {
+    double adiabatic_index;
+    double normal_magnetic_field;
+    std::array<double, 2> rho;
+    std::array<double, 2> pressure;
+    std::array<std::array<double, 3>, 2> velocity;
+    std::array<std::array<double, 2>, 2> field;
+    std::array<double, 2> outer_speeds;
+    std::array<double, 2> slow_speeds;
+    double hlld_root;
+    hllx::Unknowns unknowns;
+    // the left rotational, the contact and the right rotational speeds
+    std::array<double, 3> wave_speeds;
+    srmhd::StateVector flux;
+  };
+  const std::array<ExactFace, 5> exact_faces{
+      {// w = 0 behind the left fast front
+       {1.3333333333333333,
+        1.8269700955426738,
+        {{10.054296863290183, 9.361595184924944}},
+        {{9.6264766216275, 9.199699653921542}},
+        {{{{0.45126619136819446, -0.03444846457550386, -0.26006087330794436}},
+          {{0.4267699189091695, -0.04855541449244978, -0.2546782620069575}}}},
+        {{{{0.9720527312937778, -0.15141392986348629}},
+          {{1.0617130676003117, -0.033636267671705286}}}},
+        {{-0.16345440045796814, 0.8004081851105636}},
+        {{0.24820940422081464, 0.6041793956263946}},
+        11.80458278814884,
+        {{11.749294437751628, 11.727360090561607, 11.764380210662429,
+          1.0258369298218624, -0.06922992793729764, 1.1049994774336795,
+          -0.1217779253922892}},
+        {{0.2390847833272059, 0.44539483835372184, 0.6113788936394962}},
+        {{5.302097321693307, 22.220950378927466, -2.7101021489589185,
+          -7.659677845317158, 25.170245616660612, 0.4999579327879772,
+          0.40692701113028024}}},
+       // w = 0 behind the left rotational front
+       {1.3333333333333333,
+        1.440884193668178,
+        {{6.384768692596489, 5.081100196321117}},
+        {{0.4593117264562357, 0.33291408230584973}},
+        {{{{0.2790524830198411, -0.21383593192079883, 0.2513719933985168}},
+          {{0.3142958231604562, -0.19185098369684042, 0.2362861445904591}}}},
+        {{{{0.29815430096785217, -1.2121226016383078}},
+          {{0.16990840287791997, -0.8149036459091271}}}},
+        {{-0.3084232780326018, 0.7301718241369636}},
+        {{0.10536263110304714, 0.48150106749750254}},
+        1.5391506765923766,
+        {{1.6376082261304874, 1.5850972409167752, 1.582563083504594,
+          0.2671402680214118, -0.9842715927623513, 0.27901801120282776,
+          -1.0314990045808954}},
+        {{-0.04659201933565909, 0.3402007916864132, 0.6873241128564818}},
+        {{2.1040507631401417, 1.241655179281431, -1.175892876679411,
+          2.3104806727096796, 1.839523055797282, 0.4028200128438937,
+          -0.745366989426352}}},
+       // w = 0 behind the left slow front
+       {1.6666666666666667,
+        -0.0950873659812376,
+        {{0.20027472428590337, 0.24883200535661948}},
+        {{0.02834605865865395, 0.02243254623102927}},
+        {{{{0.10340281006624907, 0.23888772426798402, 0.07394140284159686}},
+          {{0.1183778149754314, 0.341542195463042, 0.06364896522148342}}}},
+        {{{{-0.024228328949477785, 0.07598326821380863}},
+          {{-0.038214657651466026, 0.0758860462997822}}}},
+        {{-0.3664873289153218, 0.5312656237244501}},
+        {{-0.033972008912394686, 0.2524805025853977}},
+        0.03177261653759018,
+        {{0.03257826876937196, 0.03222660186635981, 0.032200328010280645,
+          -0.04232942196230183, 0.05443576998267604, -0.0591210746281543,
+          0.07680597638676478}},
+        {{-0.04735365262903109, 0.13166673229685766, 0.2712494528675997}},
+        {{0.025136684071568306, 0.028563897737419228, 0.005703440199522239,
+          0.009090530256204944, 0.01038834072819038, 0.021408921588765173,
+          0.016367293476258843}}},
+       // w = 0 behind the right slow front (right of the contact)
+       {1.3333333333333333,
+        0.07517098148644766,
+        {{0.45732941168130603, 0.6056268484823337}},
+        {{0.017646003729453037, 0.018580290441249467}},
+        {{{{-0.058217907405674556, 0.2362460246377678, -0.11577372647256302}},
+          {{-0.04289439892891922, 0.17664284138759626, -0.2384989471282967}}}},
+        {{{{0.07497644622173352, 0.09964945295553983}},
+          {{0.01271523007921273, 0.11251495005770146}}}},
+        {{-0.324757078288138, 0.2168881343837629}},
+        {{-0.11937695408266706, 0.019998749895417063}},
+        0.026132247023600372,
+        {{0.02416896567460242, 0.024215610689783854, 0.024739048229336126,
+          0.026696165200275394, 0.0737159754925656, 0.031327760657255344,
+          0.08365415225788905}},
+        {{-0.13583859792152866, -0.05054888031148668, 0.028274175216809125}},
+        {{-0.03393414133177116, 0.02137698284396504, -0.008044366563277281,
+          0.002967610237297877, -0.005218010312121227, -0.0137141175346195,
+          0.01034805446196248}}},
+       // w = 0 behind the right fast front
+       {1.6666666666666667,
+        -0.24516032077749333,
+        {{0.15629442960965603, 0.14446860752945273}},
+        {{0.11655877182820568, 0.11338426947293104}},
+        {{{{-0.4389286150083539, -0.1815580467085505, 0.18768906957455497}},
+          {{-0.44741349933477453, -0.16944470827284605, 0.18532344735612216}}}},
+        {{{{-0.4579008716022991, -0.28759858855487785}},
+          {{-0.4141754023264632, -0.3071169077845767}}}},
+        {{-0.9162550552791057, 0.5457867817747026}},
+        {{-0.6021312267726213, -0.23683756549808405}},
+        0.25066237948767345,
+        {{0.25072678083365973, 0.25095828065851467, 0.25079481219430205,
+          -0.44619123270750943, -0.29987223935886187, -0.4391673609228094,
+          -0.29581535470053255}},
+        {{-0.6178588399280641, -0.4335610015909245, -0.17804475088478297}},
+        {{-0.07396170595896479, 0.3537584311996972, -0.03613187974555315,
+          -0.14151679860187466, -0.297077438194996, 0.14035637705688522,
+          0.1800254883990598}}}}};
+  const double tolerance = 1.0e-10;
+  const Approx speed_approx = Approx::custom().epsilon(tolerance).scale(1.0);
+  const Approx pressure_approx = Approx::custom().epsilon(tolerance).scale(0.0);
+  for (size_t index = 0; index < exact_faces.size(); ++index) {
+    CAPTURE(index);
+    const ExactFace& e = gsl::at(exact_faces, index);
+    const Face face{ideal_gas_state(e.rho[0], e.pressure[0], e.velocity[0],
+                                    e.field[0], e.adiabatic_index),
+                    ideal_gas_state(e.rho[1], e.pressure[1], e.velocity[1],
+                                    e.field[1], e.adiabatic_index),
+                    e.normal_magnetic_field, e.adiabatic_index};
+    const auto problem = seven_wave_problem(face, 0.0);
+    REQUIRE(problem.has_value());
+    const hllx::Context& c = problem->context;
+    CHECK(c.left_fast_speed == speed_approx(e.outer_speeds[0]));
+    CHECK(c.right_fast_speed == speed_approx(e.outer_speeds[1]));
+    CHECK(c.left_slow_speed == speed_approx(e.slow_speeds[0]));
+    CHECK(c.right_slow_speed == speed_approx(e.slow_speeds[1]));
+    CHECK(problem->seed[0] == pressure_approx(e.hlld_root));
+    std::array<double, 7> row{};
+    std::array<double, 7> column{};
+    hllx::SevenWaveFan fan{};
+    hllx::scales(make_not_null(&row), make_not_null(&column),
+                 make_not_null(&fan), c, problem->seed);
+    hllx::Unknowns z = problem->seed;
+    size_t steps = 0;
+    REQUIRE(hllx::newton(make_not_null(&z), make_not_null(&fan),
+                         make_not_null(&steps), c, row, column));
+    const double scale = face_scale(face);
+    const Approx field_approx =
+        Approx::custom().epsilon(tolerance).scale(std::sqrt(scale));
+    for (size_t k = 0; k < 7; ++k) {
+      CAPTURE(k);
+      CHECK(gsl::at(z, k) ==
+            (k < 3 ? pressure_approx : field_approx)(gsl::at(e.unknowns, k)));
+    }
+    CHECK(fan.left_rotational_speed == speed_approx(e.wave_speeds[0]));
+    CHECK(fan.contact_speed == speed_approx(e.wave_speeds[1]));
+    CHECK(fan.right_rotational_speed == speed_approx(e.wave_speeds[2]));
+    srmhd::StateVector flux{};
+    const auto result =
+        hllx::hllx_flux(make_not_null(&flux), face.left, face.right,
+                        e.normal_magnetic_field, e.adiabatic_index, 0.0);
+    CHECK(result.outcome == hllx::Outcome::SevenWave);
+    const Approx flux_approx = Approx::custom().epsilon(tolerance).scale(scale);
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CAPTURE(i);
+      CHECK(gsl::at(flux, i) == flux_approx(gsl::at(e.flux, i)));
+    }
+  }
+}
+
+// On field-aligned faces (B^t = v^t = 0), `field_aligned_flux` against the
+// reference's field-aligned flux with the acoustic speeds of its
+// documentation, on a ray inside each region between the outer speeds, the
+// acoustic speeds and the reference's contact speed.
+void test_reference_field_aligned(
+    const gsl::not_null<std::mt19937*> generator) {
+  INFO("field-aligned faces");
+  size_t rays_compared = 0;
+  for (size_t sample = 0; sample < 20; ++sample) {
+    const Face face = aligned_face(generator);
+    const double b_n = face.normal_magnetic_field;
+    INFO("face " << describe(face));
+    srmhd::StateVector left_state{};
+    srmhd::StateVector left_flux{};
+    srmhd::StateVector right_state{};
+    srmhd::StateVector right_flux{};
+    srmhd::state_and_flux(make_not_null(&left_state), make_not_null(&left_flux),
+                          face.left, b_n);
+    srmhd::state_and_flux(make_not_null(&right_state),
+                          make_not_null(&right_flux), face.right, b_n);
+    const auto left_bounds = srmhd::fast_speed_bounds(face.left, b_n);
+    const auto right_bounds = srmhd::fast_speed_bounds(face.right, b_n);
+    REQUIRE(left_bounds.has_value());
+    REQUIRE(right_bounds.has_value());
+    const double left_speed = std::min((*left_bounds)[0], (*right_bounds)[0]);
+    const double right_speed = std::max((*left_bounds)[1], (*right_bounds)[1]);
+    const auto acoustic = [](const srmhd::PrimitiveState& state,
+                             const double sign) {
+      const double v = state.velocity[0];
+      const double c_s = std::sqrt(state.sound_speed_squared);
+      return (v + sign * c_s) / (1.0 + sign * v * c_s);
+    };
+    const double left_acoustic_speed =
+        std::min(acoustic(face.left, -1.0), acoustic(face.right, -1.0));
+    const double right_acoustic_speed =
+        std::max(acoustic(face.left, 1.0), acoustic(face.right, 1.0));
+    // the reference's contact speed, then its flux on each of `rays`
+    const auto call_reference = [&](const std::vector<double>& rays) {
+      auto values = pypp::call<std::vector<double>>(
+          "KernelReference", "field_aligned_fluxes", reference_state(face.left),
+          reference_state(face.right), b_n, left_speed, right_speed,
+          left_acoustic_speed, right_acoustic_speed, rays);
+      REQUIRE(values.size() == 1 + srmhd::number_of_components * rays.size());
+      return values;
+    };
+    const double contact_speed = call_reference({})[0];
+    REQUIRE(std::isfinite(contact_speed));
+    const std::vector<double> rays = midpoint_rays(
+        std::array<double, 5>{{left_speed, left_acoustic_speed, contact_speed,
+                               right_acoustic_speed, right_speed}});
+    const auto expected = call_reference(rays);
+    const Approx flux_approx = Approx::custom()
+                                   .epsilon(field_aligned_flux_tolerance)
+                                   .scale(face_scale(face));
+    for (size_t ray = 0; ray < rays.size(); ++ray) {
+      const double ray_speed = rays[ray];
+      CAPTURE(ray_speed);
+      const auto flux = hllx::field_aligned_flux(
+          face.left, face.right, left_state, left_flux, right_state, right_flux,
+          left_speed, right_speed, b_n, ray_speed);
+      ++rays_compared;
+      const size_t offset = 1 + srmhd::number_of_components * ray;
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CAPTURE(i);
+        CHECK(gsl::at(flux, i) == flux_approx(expected[offset + i]));
+      }
+    }
+  }
+  CHECK(rays_compared >= 60);
+}
+
+// The tests against the reference, with a generator of their own.
+void test_against_reference() {
+  const pypp::SetupLocalPythonEnvironment local_python_env{
+      "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections"};
+  const ScopedFpeState disable_fpes(false);
+  MAKE_GENERATOR(generator);
+  test_slow_shock();
+  test_exact_faces();
+  for (const Family& family : families) {
+    test_reference_seven_wave_family(make_not_null(&generator), family);
+  }
+  test_reference_field_aligned(make_not_null(&generator));
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.HllxKernel",
                   "[Unit][GrMhd]") {
-  MAKE_GENERATOR(gen);
-  test_region_maps(make_not_null(&gen));
-  test_residual_column(make_not_null(&gen));
-  test_five_wave_part(make_not_null(&gen));
-  test_field_aligned_branch(make_not_null(&gen));
-  test_transverse_velocity_condition(make_not_null(&gen));
+  MAKE_GENERATOR(generator);
+  test_region_maps(make_not_null(&generator));
+  test_residual_column(make_not_null(&generator));
+  test_five_wave_part(make_not_null(&generator));
+  test_vanishing_field(make_not_null(&generator));
+  test_field_aligned_branch(make_not_null(&generator));
+  test_transverse_velocity_condition(make_not_null(&generator));
   test_gate_conditions();
-  test_integral_consistency(make_not_null(&gen));
+  test_integral_consistency(make_not_null(&generator));
   test_isolated_waves();
-  test_uniform_state(make_not_null(&gen));
+  test_uniform_state(make_not_null(&generator));
   test_clamp();
+  test_against_reference();
 }
