@@ -204,8 +204,21 @@ void test_region_maps(const gsl::not_null<std::mt19937*> generator) {
     }
     CHECK(hllx::closure_residual(x, bn, face.adiabatic_index) ==
           Approx::custom().epsilon(1.0e-13).scale(x[6])(0.0));
+    // A front at the contact speed leaves the density free at a given total
+    // pressure, and a front at an Alfven speed of the state the transverse
+    // field, so the jump map is singular at these speeds. Near an Alfven speed
+    // its round-off error is up to 2e-16 divided by the distance of the speed
+    // from it (the random faces of 3560 seeds, in five builds). The speeds are
+    // kept 0.1 away from the contact speed and 1e-3 from the Alfven speeds, the
+    // normal components of the k vectors at eta = -sqrt(w) and sqrt(w), where
+    // the round trip holds to 2e-13; the tolerance is a hundred times that.
+    const std::array<double, 2> alfven_speeds{
+        {hllx::k_vector(x, bn, -std::sqrt(x[6]))[0],
+         hllx::k_vector(x, bn, std::sqrt(x[6]))[0]}};
     for (const double speed : {-0.95, -0.4, 0.3, 0.97}) {
-      if (std::abs(speed - x[1]) < 0.1) {
+      if (std::abs(speed - x[1]) < 0.1 or
+          std::abs(speed - alfven_speeds[0]) < 1.0e-3 or
+          std::abs(speed - alfven_speeds[1]) < 1.0e-3) {
         continue;
       }
       CAPTURE(speed);
@@ -217,7 +230,7 @@ void test_region_maps(const gsl::not_null<std::mt19937*> generator) {
       for (size_t i = 0; i < 8; ++i) {
         CAPTURE(i);
         CHECK(gsl::at(behind, i) ==
-              Approx::custom().epsilon(1.0e-10).scale(
+              Approx::custom().epsilon(2.0e-11).scale(
                   std::max(1.0, std::abs(gsl::at(x, i))))(gsl::at(x, i)));
       }
     }
@@ -947,8 +960,9 @@ void test_clamp() {
 // SpecialRelativisticMhdReference.py, called through KernelReference.py: the
 // seven-wave fan derived from the jump conditions without any solver's code.
 // The reference finds no root and takes the four speeds as given. It is
-// evaluated at the kernel's unknowns with the kernel's speeds, so that
-// round-off is the only difference between the two.
+// evaluated at the unknowns of the test's own solve with the kernel's speeds,
+// so that round-off is the only difference between the two, but for the flux
+// of `hllx_flux`, which solves the face again (see solver_flux_tolerance).
 
 // The tolerances, about a hundred times the largest differences found on
 // 1.4e5 random faces of each family: of the six states and the rotational and
@@ -960,6 +974,15 @@ constexpr double seven_wave_flux_tolerance = 1.0e-11;
 constexpr double field_aligned_flux_tolerance = 8.7e-12;
 constexpr double seed_tolerance = 1.4e-13;
 constexpr double slow_speed_tolerance = 2.6e-12;
+// `hllx_flux` builds the seven-wave problem itself. Where that rounds
+// otherwise than `seven_wave_problem` (as when the kernel and the test are
+// compiled with different floating-point contraction), the two solves can stop
+// on either side of newton_tolerance, a step apart. Their fluxes on a ray then
+// differ by the norm of the scaled residuals at the earlier stop, below
+// newton_tolerance, times the flux's sensitivity to it, which was at most 3.4
+// on the 1.3e6 rays of 3560 seeds: by up to 3.4e-10 of the scale. The
+// tolerance leaves a factor of about thirty.
+constexpr double solver_flux_tolerance = 100.0 * hllx::newton_tolerance;
 
 // The families of random faces, `random_face` at the jumps 0.05 and 0.3.
 struct Family {
@@ -1217,7 +1240,8 @@ void check_fans_near_seed(const gsl::not_null<SevenWaveCounts*> counts,
 
 // The flux of the converged fan on each ray, from `sample_fan` and, where it
 // takes the seven-wave fan, from `hllx_flux`, against the reference's, which
-// follows the reference's fan in `values`.
+// follows the reference's fan in `values`. `hllx_flux` solves the face again,
+// so its flux is compared to the tolerance of the iteration's stopping rule.
 void check_seven_wave_ray_fluxes(const gsl::not_null<SevenWaveCounts*> counts,
                                  const Face& face, const hllx::Context& c,
                                  const hllx::SevenWaveFan& fan,
@@ -1226,6 +1250,8 @@ void check_seven_wave_ray_fluxes(const gsl::not_null<SevenWaveCounts*> counts,
                                  const double scale) {
   const Approx flux_approx =
       Approx::custom().epsilon(seven_wave_flux_tolerance).scale(scale);
+  const Approx solver_flux_approx =
+      Approx::custom().epsilon(solver_flux_tolerance).scale(scale);
   for (size_t ray = 0; ray < rays.size(); ++ray) {
     const double ray_speed = rays[ray];
     CAPTURE(ray_speed);
@@ -1247,7 +1273,8 @@ void check_seven_wave_ray_fluxes(const gsl::not_null<SevenWaveCounts*> counts,
     if (result.outcome == hllx::Outcome::SevenWave) {
       for (size_t i = 0; i < srmhd::number_of_components; ++i) {
         CAPTURE(i);
-        CHECK(gsl::at(solver_flux, i) == flux_approx(values[offset + i]));
+        CHECK(gsl::at(solver_flux, i) ==
+              solver_flux_approx(values[offset + i]));
       }
     }
   }
