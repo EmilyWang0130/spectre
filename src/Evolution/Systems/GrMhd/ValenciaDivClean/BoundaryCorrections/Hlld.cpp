@@ -224,7 +224,8 @@ double Hlld::dg_package_data(
   if (has_b_field) {
     Variables<tmpl::list<::Tags::TempScalar<0>, ::Tags::TempScalar<1>,
                          ::Tags::TempScalar<2>, ::Tags::TempScalar<3>,
-                         ::Tags::TempScalar<4>, ::Tags::TempScalar<5>>>
+                         ::Tags::TempScalar<4>, ::Tags::TempScalar<5>,
+                         ::Tags::TempScalar<6>, ::Tags::TempScalar<7>>>
         temp_buffer{num_points};
     auto& v_dot_normal = get<::Tags::TempScalar<0>>(temp_buffer);
     auto& v_squared = get<::Tags::TempScalar<1>>(temp_buffer);
@@ -232,6 +233,8 @@ double Hlld::dg_package_data(
     auto& b_dot_v = get<::Tags::TempScalar<3>>(temp_buffer);
     auto& a_squared = get(get<::Tags::TempScalar<4>>(temp_buffer));
     auto& one_minus_v2_a2 = get(get<::Tags::TempScalar<5>>(temp_buffer));
+    auto& rho_h = get(get<::Tags::TempScalar<6>>(temp_buffer));
+    auto& one_minus_a_squared = get(get<::Tags::TempScalar<7>>(temp_buffer));
     const DataVector& sound_speed_squared = get(*packaged_sound_speed_squared);
     dot_product(make_not_null(&v_dot_normal), spatial_velocity,
                 normal_covector);
@@ -245,21 +248,32 @@ double Hlld::dg_package_data(
     get(b_squared) =
         (get(b_squared) * (1.0 - get(v_squared)) + square(get(b_dot_v))) /
         get(determinant(spatial_metric));
-    a_squared =
-        get(b_squared) / (get(b_squared) +
-                          get(rest_mass_density) *
-                              (1.0 + get(*packaged_specific_internal_energy)) +
-                          get(*packaged_pressure));
+    rho_h = get(rest_mass_density) *
+                (1.0 + get(*packaged_specific_internal_energy)) +
+            get(*packaged_pressure);
+    a_squared = get(b_squared) / (get(b_squared) + rho_h);
     a_squared = clamp(a_squared, 0.0, 1.0);
+    // Where the field dominates, v_A^2 and a^2 are close to one, and 1 - a^2,
+    // 1 - v^2 a^2 and the bracket of the discriminant would lose digits if
+    // taken by subtraction. So they are built from
+    // 1 - v_A^2 = rho h / (b^2 + rho h), clamped as v_A^2 is.
+    one_minus_a_squared = rho_h / (get(b_squared) + rho_h);
+    one_minus_a_squared = clamp(one_minus_a_squared, 0.0, 1.0);
     a_squared = sound_speed_squared + a_squared * (1.0 - sound_speed_squared);
-    one_minus_v2_a2 = 1.0 - get(v_squared) * a_squared;
+    one_minus_a_squared *= 1.0 - sound_speed_squared;
+    // The dispersion relation with a^2 for c_s^2, with
+    // 1 - v^2 a^2 = (1 - v^2) + v^2 (1 - a^2) and the bracket
+    // 1 - v^2 a^2 - v_n^2 (1 - a^2) = (1 - v^2) + (v^2 - v_n^2) (1 - a^2)
+    one_minus_v2_a2 =
+        (1.0 - get(v_squared)) + get(v_squared) * one_minus_a_squared;
     auto& discriminant = get(b_dot_v);
     discriminant =
         a_squared * (1.0 - get(v_squared)) *
-        (one_minus_v2_a2 - square(get(v_dot_normal)) * (1.0 - a_squared));
+        ((1.0 - get(v_squared)) +
+         (get(v_squared) - square(get(v_dot_normal))) * one_minus_a_squared);
     discriminant = max(discriminant, 0.0);
     discriminant = sqrt(discriminant);
-    get(v_dot_normal) *= 1.0 - a_squared;
+    get(v_dot_normal) *= one_minus_a_squared;
     // The coordinate speeds subtract beta^i n_i and the mesh velocity's
     // normal component.
     get(*packaged_fast_outgoing_char_speed) =
