@@ -858,6 +858,10 @@ srmhd::StateVector field_aligned_flux(
       0.5 * ((r_left[1] - r_left[2] * lambda) / (ss_left * lambda - 1.0) +
              (r_right[1] - r_right[2] * lambda) / (ss_right * lambda - 1.0));
 
+  // The star state of a side from the jump conditions across its acoustic
+  // wave, with the energy flux S_n = (E + p) lambda of the star region, so that
+  // each component divides by the acoustic speed minus the contact speed and
+  // none by the acoustic speed alone, which can vanish.
   std::array<double, 3> u_star{};
   std::array<double, 3> f_star{};
   if (ss_left >= w) {
@@ -866,7 +870,7 @@ srmhd::StateVector field_aligned_flux(
   } else if (lambda >= w) {
     u_star[0] = r_left[0] / (ss_left - lambda);
     u_star[1] = (r_left[1] + star_pressure) / (ss_left - lambda);
-    u_star[2] = (r_left[2] + u_star[1]) / ss_left;
+    u_star[2] = (r_left[2] + star_pressure * lambda) / (ss_left - lambda);
     for (size_t k = 0; k < 3; ++k) {
       gsl::at(f_star, k) = gsl::at(f_left, k) +
                            ss_left * (gsl::at(u_star, k) - gsl::at(u_left, k));
@@ -874,7 +878,7 @@ srmhd::StateVector field_aligned_flux(
   } else if (ss_right > w) {
     u_star[0] = r_right[0] / (ss_right - lambda);
     u_star[1] = (r_right[1] + star_pressure) / (ss_right - lambda);
-    u_star[2] = (r_right[2] + u_star[1]) / ss_right;
+    u_star[2] = (r_right[2] + star_pressure * lambda) / (ss_right - lambda);
     for (size_t k = 0; k < 3; ++k) {
       gsl::at(f_star, k) =
           gsl::at(f_right, k) +
