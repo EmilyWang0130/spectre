@@ -590,6 +590,100 @@ srmhd::PrimitiveState nudged(const srmhd::PrimitiveState& state,
   return result;
 }
 
+// The flux of the kernel at a point of a flat face, as the ten corrections, in
+// a frame of the test's own: the unit normal n from the interior to the
+// exterior and a transverse pair built from another helper vector than the
+// class uses (transverse_pair), turned by `angle` about n, with every value of
+// the two states nudged by 4 ulp if `nudge`. The normal field is the state of
+// the divergence cleaning pair's fan, whose speeds are -1 and 1 in flat
+// space, and its flux the pair's. The corrections of D Y_e and Phi, which the
+// kernel does not give, are those of `corrections`.
+Values kernel_corrections(const gsl::not_null<hllx::Result*> result,
+                          const gsl::not_null<std::mt19937*> generator,
+                          const FaceSide& interior, const FaceSide& exterior,
+                          const std::array<double, 3>& n, const size_t pt,
+                          const Values& corrections, const double angle,
+                          const bool nudge) {
+  const auto [first, second] = transverse_pair(n);
+  const auto normal_component =
+      [&pt, &n](const tnsr::I<DataVector, 3, Frame::Inertial>& vector) {
+        return vector.get(0)[pt] * n[0] + vector.get(1)[pt] * n[1] +
+               vector.get(2)[pt] * n[2];
+      };
+  const double b_n_interior = normal_component(interior.magnetic_field);
+  const double b_n_exterior = normal_component(exterior.magnetic_field);
+  const double phi_interior = get(interior.divergence_cleaning_field)[pt];
+  const double phi_exterior = get(exterior.divergence_cleaning_field)[pt];
+  const double normal_field =
+      0.5 * (b_n_interior + b_n_exterior + phi_interior - phi_exterior);
+  const double normal_field_flux =
+      0.5 * (phi_interior + phi_exterior - (b_n_exterior - b_n_interior));
+  const double cosine = std::cos(angle);
+  const double sine = std::sin(angle);
+  std::array<double, 3> turned_first{};
+  std::array<double, 3> turned_second{};
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(turned_first, i) =
+        cosine * gsl::at(first, i) + sine * gsl::at(second, i);
+    gsl::at(turned_second, i) =
+        cosine * gsl::at(second, i) - sine * gsl::at(first, i);
+  }
+  srmhd::PrimitiveState left =
+      state_in_frame(interior, pt, n, turned_first, turned_second);
+  srmhd::PrimitiveState right =
+      state_in_frame(exterior, pt, n, turned_first, turned_second);
+  if (nudge) {
+    left = nudged(left, generator);
+    right = nudged(right, generator);
+  }
+  srmhd::StateVector flux{};
+  {
+    const ScopedFpeState disable_fpes(false);
+    *result = hllx::hllx_flux(make_not_null(&flux), left, right, normal_field,
+                              adiabatic_index, 0.0);
+  }
+  Values kernel_values{};
+  kernel_values[0] = flux[srmhd::density_index];
+  kernel_values[2] = flux[srmhd::energy_index];
+  kernel_values[1] = corrections[1];
+  kernel_values[9] = corrections[9];
+  for (size_t i = 0; i < 3; ++i) {
+    gsl::at(kernel_values, 3 + i) =
+        flux[srmhd::normal_momentum_index] * gsl::at(n, i) +
+        flux[srmhd::first_transverse_momentum_index] *
+            gsl::at(turned_first, i) +
+        flux[srmhd::second_transverse_momentum_index] *
+            gsl::at(turned_second, i);
+    gsl::at(kernel_values, 6 + i) =
+        normal_field_flux * gsl::at(n, i) +
+        flux[srmhd::first_transverse_field_index] * gsl::at(turned_first, i) +
+        flux[srmhd::second_transverse_field_index] * gsl::at(turned_second, i);
+  }
+  return kernel_values;
+}
+
+// Whether `corrections` at a point of a flat face are the kernel's flux on a
+// copy of the face in another frame of the test's own, every value nudged by 4
+// ulp (kernel_corrections), within 400 copies. Where round-off decides the
+// outcome of the kernel's iterations, the copies take each.
+bool is_kernel_flux_on_a_copy(const gsl::not_null<std::mt19937*> generator,
+                              const FaceSide& interior,
+                              const FaceSide& exterior,
+                              const std::array<double, 3>& n, const size_t pt,
+                              const Values& corrections) {
+  std::uniform_real_distribution<double> angle(0.0, 2.0 * std::numbers::pi);
+  hllx::Result result{};
+  for (size_t copy = 0; copy < 400; ++copy) {
+    if (difference(corrections,
+                   kernel_corrections(make_not_null(&result), generator,
+                                      interior, exterior, n, pt, corrections,
+                                      angle(*generator), true)) <= 1.0e-8) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // On a flat face: the fluxes of D, tau, S and B change sign under the
 // exchange of the two sides to the last bit; the strong form is the weak form
 // minus the interior's normal flux; and the fluxes are those of the kernel
@@ -643,96 +737,17 @@ void test_flat_faces(const gsl::not_null<std::mt19937*> generator) {
           }(),
           1.0e-14, "strong");
 
-      // The kernel, in a frame of the test's own: the normal from the
-      // interior to the exterior and a transverse pair built from another
-      // helper vector than the class uses.
+      // The kernel in a frame of the test's own. The two frames give the same
+      // flux to round-off, amplified by the iterations. Where round-off
+      // decides the root, the two frames may end on different ones; the
+      // class's flux is then the kernel's on a copy of the face in another
+      // frame, every value nudged by 4 ulp.
       const std::array<double, 3> n{
           {get<0>(normal)[pt], get<1>(normal)[pt], get<2>(normal)[pt]}};
-      std::array<double, 3> first =
-          std::abs(n[2]) < 0.8 ? std::array<double, 3>{{0.0, 0.0, 1.0}}
-                               : std::array<double, 3>{{1.0, 0.0, 0.0}};
-      const double projection =
-          first[0] * n[0] + first[1] * n[1] + first[2] * n[2];
-      double norm = 0.0;
-      for (size_t i = 0; i < 3; ++i) {
-        gsl::at(first, i) -= projection * gsl::at(n, i);
-        norm += square(gsl::at(first, i));
-      }
-      for (auto& component : first) {
-        component /= std::sqrt(norm);
-      }
-      const std::array<double, 3> second{{n[1] * first[2] - n[2] * first[1],
-                                          n[2] * first[0] - n[0] * first[2],
-                                          n[0] * first[1] - n[1] * first[0]}};
-      // In flat space the flux of the normal field along the normal is Phi
-      // and the speeds of the pair are -1 and 1.
-      const auto normal_component =
-          [&pt, &n](const tnsr::I<DataVector, 3, Frame::Inertial>& vector) {
-            return vector.get(0)[pt] * n[0] + vector.get(1)[pt] * n[1] +
-                   vector.get(2)[pt] * n[2];
-          };
-      const double b_n_interior = normal_component(interior.magnetic_field);
-      const double b_n_exterior = normal_component(exterior.magnetic_field);
-      const double phi_interior = get(interior.divergence_cleaning_field)[pt];
-      const double phi_exterior = get(exterior.divergence_cleaning_field)[pt];
-      const double normal_field =
-          0.5 * (b_n_interior + b_n_exterior + phi_interior - phi_exterior);
-      const double normal_field_flux =
-          0.5 * (phi_interior + phi_exterior - (b_n_exterior - b_n_interior));
-      // The flux of the kernel in the frame (n, first, second) turned by
-      // `angle` about n, every value of the two states nudged by 4 ulp if
-      // `nudge`.
       hllx::Result kernel_result{};
-      const auto kernel_values = [&](const double angle, const bool nudge) {
-        const double cosine = std::cos(angle);
-        const double sine = std::sin(angle);
-        std::array<double, 3> turned_first{};
-        std::array<double, 3> turned_second{};
-        for (size_t i = 0; i < 3; ++i) {
-          gsl::at(turned_first, i) =
-              cosine * gsl::at(first, i) + sine * gsl::at(second, i);
-          gsl::at(turned_second, i) =
-              cosine * gsl::at(second, i) - sine * gsl::at(first, i);
-        }
-        srmhd::PrimitiveState left =
-            state_in_frame(interior, pt, n, turned_first, turned_second);
-        srmhd::PrimitiveState right =
-            state_in_frame(exterior, pt, n, turned_first, turned_second);
-        if (nudge) {
-          left = nudged(left, generator);
-          right = nudged(right, generator);
-        }
-        srmhd::StateVector flux{};
-        {
-          const ScopedFpeState disable_fpes(false);
-          kernel_result = hllx::hllx_flux(make_not_null(&flux), left, right,
-                                          normal_field, adiabatic_index, 0.0);
-        }
-        Values result{};
-        result[0] = flux[srmhd::density_index];
-        result[2] = flux[srmhd::energy_index];
-        result[1] = weak_values[1];
-        result[9] = weak_values[9];
-        for (size_t i = 0; i < 3; ++i) {
-          gsl::at(result, 3 + i) =
-              flux[srmhd::normal_momentum_index] * gsl::at(n, i) +
-              flux[srmhd::first_transverse_momentum_index] *
-                  gsl::at(turned_first, i) +
-              flux[srmhd::second_transverse_momentum_index] *
-                  gsl::at(turned_second, i);
-          gsl::at(result, 6 + i) = normal_field_flux * gsl::at(n, i) +
-                                   flux[srmhd::first_transverse_field_index] *
-                                       gsl::at(turned_first, i) +
-                                   flux[srmhd::second_transverse_field_index] *
-                                       gsl::at(turned_second, i);
-        }
-        return result;
-      };
-      // The two frames give the same flux to round-off, amplified by the
-      // iterations. Where round-off decides the root, the two frames may
-      // end on different ones; the class's flux is then the kernel's on a
-      // copy of the face in another frame, every value nudged by 4 ulp.
-      const Values expected = kernel_values(0.0, false);
+      const Values expected =
+          kernel_corrections(make_not_null(&kernel_result), generator, interior,
+                             exterior, n, pt, weak_values, 0.0, false);
       ++points;
       if (kernel_result.outcome == hllx::Outcome::SevenWave) {
         ++seven_wave_points;
@@ -741,15 +756,9 @@ void test_flat_faces(const gsl::not_null<std::mt19937*> generator) {
       const double largest = difference(weak_values, expected);
       if (largest > 1.0e-8) {
         ++other_roots;
-        std::uniform_real_distribution<double> angle(0.0,
-                                                     2.0 * std::numbers::pi);
-        bool found = false;
-        for (size_t copy = 0; copy < 400 and not found; ++copy) {
-          found = difference(weak_values,
-                             kernel_values(angle(*generator), true)) <= 1.0e-8;
-        }
         CAPTURE(largest);
-        CHECK(found);
+        CHECK(is_kernel_flux_on_a_copy(generator, interior, exterior, n, pt,
+                                       weak_values));
       }
     }
   }
@@ -829,7 +838,7 @@ void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
 void test_lapse_rescaling(const gsl::not_null<std::mt19937*> generator) {
   const size_t num_points = 5;
   const Hllx correction{1.0e-30, 1.0e-8};
-  size_t other_roots = 0;
+  size_t other_outcomes = 0;
   for (size_t which = 0; which < 8; ++which) {
     CAPTURE(which);
     const auto normal = some_normal(generator, num_points, which);
@@ -850,20 +859,30 @@ void test_lapse_rescaling(const gsl::not_null<std::mt19937*> generator) {
       for (double& x : scaled) {
         x /= lapse;
       }
-      // The kernel sees the same states at either lapse, but the normal field
-      // of the cleaning pair's fan can differ in its last bit; where round-off
-      // decides the root of the seven-wave fan, the two can end on different
-      // roots (as in test_flat_faces).
+      // The kernel gets the same states at either lapse, but the normal field
+      // of the cleaning pair's fan can differ in its last bit or two. Where
+      // the seven-wave stage continues in the slow speeds, a step that
+      // converges at one normal field can fail at the other: the two
+      // corrections are then fans at different slow speeds, or one is the
+      // HLLD fan where the last fan's states are not physical. These are two
+      // outcomes, not two roots of the same equations (the six points where
+      // the two differ by more than 1e-3 on seeds 1-10 000, traced). Their
+      // difference has no bound; the lapsed correction is the kernel's flux
+      // on a copy of the face, as in test_flat_faces. Two outcomes are rare:
+      // 3 of the 142 400 points of seeds 1-3560, never two in a seed.
       const double largest = difference(scaled, values(flat, pt));
       if (largest > 1.0e-10) {
-        ++other_roots;
+        ++other_outcomes;
         CAPTURE(largest);
-        CHECK(largest < 1.0e-3);
+        const std::array<double, 3> n{
+            {get<0>(normal)[pt], get<1>(normal)[pt], get<2>(normal)[pt]}};
+        CHECK(is_kernel_flux_on_a_copy(generator, interior, exterior, n, pt,
+                                       scaled));
       }
     }
   }
-  CAPTURE(other_roots);
-  CHECK(other_roots <= 2);
+  CAPTURE(other_outcomes);
+  CHECK(other_outcomes <= 2);
 }
 
 // A random rotation of flat space, from a random unit quaternion.
