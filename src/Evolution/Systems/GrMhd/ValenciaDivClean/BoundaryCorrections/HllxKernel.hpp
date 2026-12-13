@@ -374,6 +374,19 @@ SevenWaveOutcome solve_seven_wave_fan(
  * with \f$B^n \neq 0\f$. The last condition makes the fast and the
  * rotational waves coincide; the others bound the error of the reduction to
  * hydrodynamics, which assumes \f$B^t = v^t = 0\f$.
+ *
+ * On a uniform state that error is in the mass flux alone. There \f$S_n\f$
+ * differs from \f$(E' + p') v^n\f$, with \f$E' = E - (B^n)^2 / 2\f$ and
+ * \f$p' = F(S_n) + (B^n)^2 / 2 - S_n v^n\f$, by
+ * \f$\Delta = -(B^n)^2 v^n |v^t|^2 - B^n (1 - (v^n)^2) v^t \cdot B^t\f$, so
+ * the contact speed of `field_aligned_flux` misses \f$v^n\f$ by
+ * \f$\Delta / ((E' + p') (1 - (v^n)^2))\f$ to first order, and on a ray
+ * between the acoustic speeds the flux of \f$D\f$ misses the state's by at
+ * most \f$D\f$ times that, the flux of \f$\tau\f$ by the opposite. The
+ * conditions bound \f$|\Delta|\f$ by
+ * \f$2 \epsilon_p p (|v^n| + 1 - (v^n)^2)\f$, so the miss is at most about
+ * \f$\frac{5}{2} \epsilon_p D p / (\rho h (1 - (v^n)^2))\f$. It does not
+ * vanish at \f$v^n = 0\f$ where both \f$B^t\f$ and \f$v^t\f$ are present.
  */
 bool takes_field_aligned_branch(
     const SpecialRelativisticMhd_detail::PrimitiveState& left,
