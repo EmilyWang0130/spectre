@@ -1012,8 +1012,9 @@ void check_fan(const hlld::Fan& fan, const ReferenceFan& expected,
 // the outer speeds; the HLL state and flux at the kernel's outer speeds; the
 // total pressure of the ideal gas with the HLL state, which the kernel finds
 // where the reference finds any, and which is one of the reference's; and,
-// where the kernel's seed is the root of the quadratic, that root.
-void check_first_steps(const Face& face, const Setup& s,
+// where the kernel's seed is the root of the quadratic, that root. Returns
+// whether it compared such a root.
+bool check_first_steps(const Face& face, const Setup& s,
                        const double seed_tolerance) {
   const double b_n = face.normal_magnetic_field;
   const auto expected = pypp::call<std::vector<double>>(
@@ -1060,19 +1061,32 @@ void check_first_steps(const Face& face, const Setup& s,
   const auto seed = hlld::seed_pressure(
       make_not_null(&from_quadratic), u_hll, f_hll, b_n, s.left_total_pressure,
       s.right_total_pressure, face.adiabatic_index);
-  if (from_quadratic) {
-    const double root = expected[gases_offset - 1];
-    CHECK(seed.has_value() == not std::isnan(root));
-    if (seed.has_value()) {
-      CHECK(*seed == seed_approx(root));
-    }
+  if (not from_quadratic) {
+    return false;
   }
+  // The root of the quadratic passes through zero where m F_E = F_m E, and
+  // the two terms of that constant cancel there (by five digits on the faces
+  // whose relative difference came closest to the tolerance). It is a
+  // starting point of the root search, so it is compared to the face's
+  // pressure scale, the larger of the two total pressures, and not relatively.
+  const Approx root_approx =
+      Approx::custom()
+          .epsilon(seed_tolerance)
+          .scale(std::max(s.left_total_pressure, s.right_total_pressure));
+  const double root = expected[gases_offset - 1];
+  CHECK(seed.has_value() == not std::isnan(root));
+  if (seed.has_value()) {
+    CHECK(*seed == root_approx(root));
+  }
+  return true;
 }
 
 // What the assertions on a family count.
 struct FamilyCounts {
   // the faces where the kernel accepts a fan
   size_t fans = 0;
+  // the faces whose seed is the root of the quadratic
+  size_t quadratic_seeds = 0;
   // the fans compared, at the roots and at the trial pressures
   size_t trial_pressures = 0;
   // the rays compared
@@ -1164,7 +1178,9 @@ void test_reference_family(const gsl::not_null<std::mt19937*> generator,
     const Setup s = setup(face);
     {
       INFO("face " << describe(face));
-      check_first_steps(face, s, family.tolerances.seed);
+      if (check_first_steps(face, s, family.tolerances.seed)) {
+        ++counts.quadratic_seeds;
+      }
     }
     bool from_quadratic = false;
     const auto root = kernel_root(make_not_null(&from_quadratic), s, face);
@@ -1201,6 +1217,11 @@ void test_reference_family(const gsl::not_null<std::mt19937*> generator,
                      at_root, s.scale, family.tolerances.ray_flux);
   }
   CHECK(counts.fans >= family.fewest_fans);
+  // Where the normal field is small, every seed is the root of the quadratic,
+  // and every one is compared.
+  if (family.normal_field_factor < 1.0) {
+    CHECK(counts.quadratic_seeds == faces_per_family);
+  }
   CHECK(counts.trial_pressures > counts.fans);
   CHECK(counts.rays > counts.fans);
   // The two codes agree where the fan has no enthalpy behind a fast wave, and
