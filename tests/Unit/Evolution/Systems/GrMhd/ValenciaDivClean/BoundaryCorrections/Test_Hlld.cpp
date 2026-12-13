@@ -1125,10 +1125,13 @@ void test_shift_and_mesh_velocity(
                 "tangential shift");
 
     Values previous{};
-    constexpr size_t num_shifts = 141;
-    const double step = 2.8 / (num_shifts - 1.0);
+    // The shifts -1.39, -1.37, ..., 1.39. The light cone |s| = 1 lies half a
+    // step from the nearest ones: on a shift within round-off of it, the side
+    // the class takes depends on how beta^i n_i rounds.
+    constexpr size_t num_shifts = 140;
+    const double step = 0.02;
     for (size_t j = 0; j < num_shifts; ++j) {
-      const double s = -1.4 + step * static_cast<double>(j);
+      const double s = -1.39 + step * static_cast<double>(j);
       CAPTURE(s);
       Geometry shifted = flat;
       for (size_t i = 0; i < 3; ++i) {
@@ -1137,7 +1140,8 @@ void test_shift_and_mesh_velocity(
       const Values g = correction_with(shifted);
       // Where the face crosses the light cone, the normal field handed to the
       // solver switches from the middle state of the divergence cleaning
-      // pair's fan to the upwind side's own, and the correction jumps there.
+      // pair's fan to the upwind side's own (at |beta^i n_i| = alpha exactly,
+      // the upwind side's), and the correction jumps there.
       const double previous_s = s - step;
       const bool crosses_light_cone =
           (std::abs(s) - 1.0) * (std::abs(previous_s) - 1.0) <= 0.0;
