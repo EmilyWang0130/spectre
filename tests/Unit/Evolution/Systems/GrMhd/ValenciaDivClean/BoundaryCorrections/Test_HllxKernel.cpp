@@ -98,11 +98,6 @@ struct SevenWaveProblem {
 std::optional<SevenWaveProblem> seven_wave_problem(const Face& face,
                                                    const double ray_speed) {
   const double bn = face.normal_magnetic_field;
-  if (hllx::takes_field_aligned_branch(
-          face.left, face.right, bn, hllx::field_aligned_tolerance,
-          hllx::field_aligned_pressure_tolerance)) {
-    return std::nullopt;
-  }
   srmhd::StateVector left_state{};
   srmhd::StateVector left_flux{};
   srmhd::StateVector right_state{};
@@ -122,6 +117,16 @@ std::optional<SevenWaveProblem> seven_wave_problem(const Face& face,
   const double left_speed = std::min((*left_fast)[0], (*right_fast)[0]);
   const double right_speed = std::max((*left_fast)[1], (*right_fast)[1]);
   if (left_speed >= ray_speed or right_speed <= ray_speed) {
+    return std::nullopt;
+  }
+  // a face inside the gates whose contact speed passes the branch's check
+  if (hllx::takes_field_aligned_branch(
+          face.left, face.right, bn, hllx::field_aligned_tolerance,
+          hllx::field_aligned_pressure_tolerance) and
+      hllx::field_aligned_flux(face.left, face.right, left_state, left_flux,
+                               right_state, right_flux, left_speed, right_speed,
+                               bn, ray_speed)
+          .has_value()) {
     return std::nullopt;
   }
   const auto hll_state = srmhd::hll_state(left_state, left_flux, right_state,
@@ -566,9 +571,18 @@ void test_field_aligned_branch(const gsl::not_null<std::mt19937*> generator) {
   CHECK(branch > 300);
 }
 
+// Identical states give the flux of that state on every ray to round-off,
+// in the field-aligned branch as outside it: the largest difference on seeds
+// 1-10 000 was 5.5e-13 of the scale, in five builds, outside the branch, and
+// in it 6.7e-16 on 1.2e7 states drawn inside its gates; the tolerance is a
+// hundred times the larger.
+constexpr double uniform_state_tolerance = 5.5e-11;
+
 // With B^t = 0 and B_n^2 v_t^2 / 2 above the tolerance the branch is not
-// taken, and identical states give the flux of that state. The test of
-// v^t is needed: the closed form misses the mass flux of such a state.
+// taken, below it it is, and identical states give the flux of that state
+// either way. The closed form gives it too, far outside the gates: what the
+// test of v^t bounds is the rotational waves that a jump of v^t drives,
+// which the branch does not resolve.
 void test_transverse_velocity_condition(
     const gsl::not_null<std::mt19937*> generator) {
   const ScopedFpeState disable_fpes(false);
@@ -596,18 +610,19 @@ void test_transverse_velocity_condition(
         CHECK(gsl::at(flux, i) ==
               local_approx(gsl::at(f, i) - ray_speed * gsl::at(u, i)));
       }
-      // the closed form, had it been taken, misses the mass flux inside
-      // its fan
-      if (ray_speed != 0.0) {
-        continue;
-      }
+      // the closed form, had it been taken, gives the state's own flux
       const auto speeds = srmhd::fast_speed_bounds(state, bn);
       REQUIRE(speeds.has_value());
-      const srmhd::StateVector closed_form = hllx::field_aligned_flux(
+      const auto closed_form = hllx::field_aligned_flux(
           state, state, u, f, u, f, (*speeds)[0], (*speeds)[1], bn, ray_speed);
-      const double expected_mass_flux = f[0] - ray_speed * u[0];
-      CHECK(std::abs(closed_form[0] - expected_mass_flux) >
-            1.0e-3 * u[0] * (0.1 + std::sqrt(state.sound_speed_squared)));
+      REQUIRE(closed_form.has_value());
+      const Approx uniform_approx = Approx::custom()
+                                        .epsilon(uniform_state_tolerance)
+                                        .scale(largest_magnitude(u, f));
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CHECK(gsl::at(*closed_form, i) ==
+              uniform_approx(gsl::at(f, i) - ray_speed * gsl::at(u, i)));
+      }
     }
   }
   // Random aligned faces: v^t below the tolerance takes the branch, above it
@@ -641,12 +656,12 @@ void test_transverse_velocity_condition(
         hllx::hllx_flux(make_not_null(&flux), face.left, face.right, bn,
                         face.adiabatic_index, 0.0);
     CHECK((result.outcome == hllx::Outcome::FieldAligned) == (factor < 1.0));
-    if (factor > 1.0) {
-      const Approx local_approx =
-          Approx::custom().epsilon(1.0e-6).scale(largest_magnitude(u, f));
-      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
-        CHECK(gsl::at(flux, i) == local_approx(gsl::at(f, i)));
-      }
+    const Approx local_approx =
+        Approx::custom()
+            .epsilon(factor < 1.0 ? uniform_state_tolerance : 1.0e-6)
+            .scale(largest_magnitude(u, f));
+    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+      CHECK(gsl::at(flux, i) == local_approx(gsl::at(f, i)));
     }
   }
 }
@@ -913,33 +928,18 @@ void test_isolated_waves() {
   }
 }
 
-// Identical states outside the field-aligned branch give the flux of that
-// state on every ray to round-off: the largest difference on seeds 1-10 000
-// was 5.5e-13 of the scale, in five builds; the tolerance is a hundred times
-// that.
-constexpr double uniform_state_tolerance = 5.5e-11;
-
-// The flux of identical states on a ray against the state's own.
+// The flux of identical states on a ray against the state's own, every
+// component within uniform_state_tolerance of the scale.
 //
-// The field-aligned branch takes the flux of the hydrodynamic variables (D,
-// S_n, E' = E - (B^n)^2 / 2), with the contact speed the root of the
-// quadratic of `field_aligned_flux`, which here has the state's own S_n, E'
-// and F(S_n). Its root is v^n only where S_n = (E' + p') v^n, with
-// p' = F(S_n) + (B^n)^2 / 2 - S_n v^n, as in hydrodynamics. On a magnetized
-// state that relation fails by
-//   Delta = S_n - (E' + p') v^n
-//         = -(B^n)^2 v^n |v^t|^2 - B^n (1 - (v^n)^2) v^t . B^t,
-// and the root lambda* misses v^n by Delta / ((E' + p') (1 - (v^n)^2)) to
-// first order in Delta. The star states from the jump conditions across the
-// acoustic waves keep the state's S_n and E, but not its D: on a ray w in the
-// star region of the acoustic speed lambda_s, F(D) - w D exceeds the state's
-// by D (lambda_s - w) (lambda* - v^n) / (lambda_s - lambda*), at most
-// D |lambda* - v^n| in magnitude, and that of tau by the opposite. The other
-// components take the HLL flux of the state, its own. In the branch D and tau
-// are therefore checked to differ by opposite amounts of at most
-// 1.1 D |Delta| / ((E' + p') (1 - (v^n)^2)), the factor for the second order
-// (it reached 1.002 on uniform states drawn inside the gates), and the rest
-// to round-off. The gates bound |Delta| by 2 eps_p p (|v^n| + 1 - (v^n)^2).
+// In the field-aligned branch the hydrodynamic variables (D, S_n,
+// E' = E - (B^n)^2 / 2) of a state obey S_n = (E' + p') v^n - Delta, with
+// p' = F(S_n) + (B^n)^2 / 2 - S_n v^n and
+//   Delta = (B^n)^2 v^n |v^t|^2 + B^n (1 - (v^n)^2) v^t . B^t,
+// and the star regions of `field_aligned_flux` the same relation with
+// Delta*, taken from the HLL state and flux of B^t. For identical states
+// those are the state's B^t and F(B^t), so Delta* is the state's Delta at
+// v^n, the contact speed is v^n and the star states are the state: the flux
+// is the state's own on every ray, as outside the branch.
 void check_uniform_flux(const srmhd::PrimitiveState& state,
                         const double normal_magnetic_field,
                         const double adiabatic_index, const double ray_speed) {
@@ -956,44 +956,26 @@ void check_uniform_flux(const srmhd::PrimitiveState& state,
       hllx::hllx_flux(make_not_null(&result), state, state,
                       normal_magnetic_field, adiabatic_index, ray_speed)
           .outcome;
-  const double scale = largest_magnitude(u, f);
-  const Approx local_approx =
-      Approx::custom().epsilon(uniform_state_tolerance).scale(scale);
-  if (not hllx::takes_field_aligned_branch(
+  const Approx local_approx = Approx::custom()
+                                  .epsilon(uniform_state_tolerance)
+                                  .scale(largest_magnitude(u, f));
+  if (hllx::takes_field_aligned_branch(
           state, state, normal_magnetic_field, hllx::field_aligned_tolerance,
           hllx::field_aligned_pressure_tolerance)) {
-    for (size_t i = 0; i < srmhd::number_of_components; ++i) {
-      CAPTURE(i);
-      CHECK(gsl::at(result, i) == local_approx(gsl::at(expected, i)));
-    }
-    return;
+    CHECK((outcome == hllx::Outcome::FieldAligned or
+           outcome == hllx::Outcome::Supersonic));
   }
-  CHECK((outcome == hllx::Outcome::FieldAligned or
-         outcome == hllx::Outcome::Supersonic));
-  for (const size_t i :
-       {srmhd::normal_momentum_index, srmhd::first_transverse_momentum_index,
-        srmhd::second_transverse_momentum_index,
-        srmhd::first_transverse_field_index,
-        srmhd::second_transverse_field_index}) {
+  for (size_t i = 0; i < srmhd::number_of_components; ++i) {
     CAPTURE(i);
     CHECK(gsl::at(result, i) == local_approx(gsl::at(expected, i)));
   }
-  constexpr size_t d = srmhd::density_index;
-  constexpr size_t tau = srmhd::energy_index;
-  constexpr size_t s_n = srmhd::normal_momentum_index;
-  CHECK(result[d] + result[tau] == local_approx(expected[d] + expected[tau]));
-  const double v_n = state.velocity[0];
-  const double e_plus_p = u[tau] + u[d] + f[s_n] - u[s_n] * v_n;
-  const double delta = u[s_n] - e_plus_p * v_n;
-  CHECK(std::abs(result[d] - expected[d]) <=
-        1.1 * u[d] * std::abs(delta) / (e_plus_p * (1.0 - square(v_n))) +
-            uniform_state_tolerance * scale);
 }
 
 // Identical states on every ray (check_uniform_flux): those of random faces,
 // and states drawn inside the gates of the field-aligned branch with a
 // transverse field and velocity of random directions and sizes up to 0.99 of
-// the gates' limits, the first with v^n = 0 and the two parallel.
+// the gates' limits, the first with v^n = 0 and the two parallel, whose mass
+// flux on the ray 0 vanishes.
 void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
   const ScopedFpeState disable_fpes(false);
   const std::array<double, 5> rays{{-0.999, -0.3, 0.0, 0.2, 0.999}};
@@ -1052,13 +1034,6 @@ void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
     for (const double ray_speed : rays) {
       CAPTURE(ray_speed);
       check_uniform_flux(state, b_n, adiabatic_index, ray_speed);
-    }
-    if (sample == 0) {
-      // A mass flux through a face that the gas does not cross
-      srmhd::StateVector flux{};
-      hllx::hllx_flux(make_not_null(&flux), state, state, b_n, adiabatic_index,
-                      0.0);
-      CHECK(std::abs(flux[srmhd::density_index]) > 1.0e-6 * rho);
     }
   }
 }
@@ -1855,11 +1830,12 @@ void test_reference_field_aligned(
       const auto flux = hllx::field_aligned_flux(
           face.left, face.right, left_state, left_flux, right_state, right_flux,
           left_speed, right_speed, b_n, ray_speed);
+      REQUIRE(flux.has_value());
       ++rays_compared;
       const size_t offset = 1 + srmhd::number_of_components * ray;
       for (size_t i = 0; i < srmhd::number_of_components; ++i) {
         CAPTURE(i);
-        CHECK(gsl::at(flux, i) == flux_approx(expected[offset + i]));
+        CHECK(gsl::at(*flux, i) == flux_approx(expected[offset + i]));
       }
     }
   }

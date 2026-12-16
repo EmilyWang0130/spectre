@@ -47,7 +47,8 @@ namespace grmhd::ValenciaDivClean::BoundaryCorrections {
  * solver cannot be used. See `Hlld` for all of these. A point keeps the flux of
  * the HLLD fan where the seven-wave fan is not found, and the HLL flux where
  * the HLLD fan is not found either, except at points that pass the
- * field-aligned branch's fallback tests, which take that branch.
+ * field-aligned branch's fallback tests and its check of the contact speed,
+ * which take that branch.
  *
  * The closure of the seven-wave fan is an ideal gas whose adiabatic index is
  * the mean of the two sides' \f$1 + p / (\rho \epsilon)\f$, the index of the

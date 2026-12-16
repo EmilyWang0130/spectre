@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 
 #include "Evolution/Systems/GrMhd/ValenciaDivClean/BoundaryCorrections/SpecialRelativisticMhd.hpp"
 
@@ -62,8 +63,9 @@ class not_null;
  * the rotational waves coincide and the construction degenerates. There the
  * longitudinal part of the system is relativistic hydrodynamics, and the
  * flux is the relativistic HLLC flux of Mignone and Bodo (2005) between the
- * slow (acoustic) speeds (`field_aligned_flux`). `hllx_flux` strings all of
- * this together with the HLLD solver.
+ * slow (acoustic) speeds, with a star relation that carries a small
+ * transverse field and velocity (`field_aligned_flux`). `hllx_flux` strings
+ * all of this together with the HLLD solver.
  *
  * The functions take the speed \f$w\f$ of the ray on which the fan is sampled
  * and return \f$F - w U\f$ of the region that contains it, as the HLLD kernel
@@ -372,21 +374,16 @@ SevenWaveOutcome solve_seven_wave_fan(
  * \f}
  *
  * with \f$B^n \neq 0\f$. The last condition makes the fast and the
- * rotational waves coincide; the others bound the error of the reduction to
- * hydrodynamics, which assumes \f$B^t = v^t = 0\f$.
- *
- * On a uniform state that error is in the mass flux alone. There \f$S_n\f$
- * differs from \f$(E' + p') v^n\f$, with \f$E' = E - (B^n)^2 / 2\f$ and
- * \f$p' = F(S_n) + (B^n)^2 / 2 - S_n v^n\f$, by
- * \f$\Delta = -(B^n)^2 v^n |v^t|^2 - B^n (1 - (v^n)^2) v^t \cdot B^t\f$, so
- * the contact speed of `field_aligned_flux` misses \f$v^n\f$ by
- * \f$\Delta / ((E' + p') (1 - (v^n)^2))\f$ to first order, and on a ray
- * between the acoustic speeds the flux of \f$D\f$ misses the state's by at
- * most \f$D\f$ times that, the flux of \f$\tau\f$ by the opposite. The
- * conditions bound \f$|\Delta|\f$ by
- * \f$2 \epsilon_p p (|v^n| + 1 - (v^n)^2)\f$, so the miss is at most about
- * \f$\frac{5}{2} \epsilon_p D p / (\rho h (1 - (v^n)^2))\f$. It does not
- * vanish at \f$v^n = 0\f$ where both \f$B^t\f$ and \f$v^t\f$ are present.
+ * rotational waves coincide. The others bound the waves that
+ * `field_aligned_flux` does not resolve. It gives \f$D\f$, \f$S_n\f$ and
+ * \f$E\f$ a fan of the two acoustic waves and the contact, and the transverse
+ * components the HLL flux between the outer speeds, so the rotational waves,
+ * across which \f$B^t\f$ and \f$v^t\f$ turn, are spread over the whole fan.
+ * So is the jump of the transverse momentum at a contact, where the density
+ * changes and \f$v^t\f$ and \f$B^t\f$ do not: the transverse components take
+ * the HLL flux there too. Identical states get their own flux on every ray,
+ * and an isolated contact its own \f$D\f$, \f$S_n\f$ and \f$E\f$, whatever
+ * \f$B^t\f$ and \f$v^t\f$.
  */
 bool takes_field_aligned_branch(
     const SpecialRelativisticMhd_detail::PrimitiveState& left,
@@ -394,31 +391,82 @@ bool takes_field_aligned_branch(
     double normal_magnetic_field, double tolerance, double pressure_tolerance);
 
 /*!
- * \brief The flux \f$F - w U\f$ of the field-aligned branch.
+ * \brief The flux \f$F - w U\f$ of the field-aligned branch, or nothing where
+ * its contact speed is not between its acoustic speeds.
  *
- * With \f$B^t = v^t = 0\f$ the variables \f$(D, S_n, E - (B^n)^2 / 2)\f$ obey
- * relativistic hydrodynamics, with the normal momentum flux
- * \f$F(S_n) + (B^n)^2 / 2\f$. Their flux is the HLLC flux of Mignone and
- * Bodo (2005) between the slow speeds
- * \f$\min_{L,R} (v^n - c_s) / (1 - v^n c_s)\f$ and
- * \f$\max_{L,R} (v^n + c_s) / (1 + v^n c_s)\f$, with the contact speed the
- * root inside the light cone of
+ * The variables \f$q = (D, S_n, E')\f$, with \f$E' = E - (B^n)^2 / 2\f$ and
+ * the normal momentum flux \f$F_{S_n} = F(S_n) + (B^n)^2 / 2\f$, take a fan of
+ * three waves: the acoustic waves at
+ * \f$\lambda_{sL} = \min_{L,R} (v^n - c_s) / (1 - v^n c_s)\f$ and
+ * \f$\lambda_{sR} = \max_{L,R} (v^n + c_s) / (1 + v^n c_s)\f$, and the contact
+ * at \f$\lambda_*\f$. A state has \f$F(D) = D v^n\f$ and \f$F(E) = S_n\f$,
+ * and with \f$p' = F_{S_n} - S_n v^n\f$
  *
  * \f{align*}{
- *   F_E^\mathrm{hll} \lambda^2 - (E^\mathrm{hll} + F_{S_n}^\mathrm{hll})
- *   \lambda + S_n^\mathrm{hll} = 0,
+ *   S_n &= (E' + p') v^n - \Delta, &
+ *   \Delta &= (B^n)^2 v^n |v^t|^2 + B^n (1 - (v^n)^2) v^t \cdot B^t
+ *   = (v^n B^t - F(B^t)) \cdot (B^t - v^n F(B^t)),
  * \f}
  *
- * written as \f$\lambda = 2 S_n^\mathrm{hll} / (\beta + \sqrt{\beta^2 - 4
- * F_E^\mathrm{hll} S_n^\mathrm{hll}})\f$ with
- * \f$\beta = E^\mathrm{hll} + F_{S_n}^\mathrm{hll}\f$, so that it does not
- * cancel where \f$F_E^\mathrm{hll}\f$ is small, and the pressure at the
- * contact the mean of the values its two sides give. The other components
- * take the HLL flux between the outer speeds `left_speed` and `right_speed`.
- * The states and fluxes are those of
- * `SpecialRelativisticMhd_detail::StateVector`, with \f$\tau\f$.
+ * which is the relation of relativistic hydrodynamics where \f$v^t = 0\f$. A
+ * star region obeys the same with \f$v^n = \lambda_*\f$, its pressure
+ * \f$p_*\f$ and \f$\Delta = \Delta_*\f$. One \f$\Delta_*\f$ serves both star
+ * regions: \f$\Delta\f$ depends only on the velocity and the field, which are
+ * continuous across the contact, and a value of its own on each side would
+ * break the jump condition of the energy there. It is the \f$\Delta\f$ of a
+ * state with the normal velocity \f$\lambda\f$, the transverse field
+ * \f$\bar{B}\f$ and its flux \f$\bar{F}\f$, the HLL state and flux of
+ * \f$B^t\f$ between the outer speeds `left_speed` and `right_speed`:
+ *
+ * \f{align*}{
+ *   \Delta_*(\lambda) = (\lambda \bar{B} - \bar{F}) \cdot
+ *   (\bar{B} - \lambda \bar{F}) = c_0 + c_1 \lambda + c_0 \lambda^2,
+ * \f}
+ *
+ * with \f$c_0 = -\bar{F} \cdot \bar{B}\f$ and
+ * \f$c_1 = |\bar{B}|^2 + |\bar{F}|^2\f$, at \f$\lambda = \lambda_*\f$. With
+ * \f$R = \lambda_s q - F(q)\f$ of the side of the acoustic speed
+ * \f$\lambda_s\f$, the jump conditions across it give
+ *
+ * \f{align*}{
+ *   D_* &= \frac{R_D}{\lambda_s - \lambda_*}, &
+ *   S_{n*} &= \frac{R_{S_n} + p_*}{\lambda_s - \lambda_*}, \\
+ *   E'_* &= \frac{R_E + p_* \lambda_* - \Delta_*}{\lambda_s - \lambda_*}, &
+ *   p_{*s} &= \frac{R_{S_n} - R_E \lambda_* + \lambda_s \Delta_*}
+ *   {\lambda_s \lambda_* - 1},
+ * \f}
+ *
+ * and the two sides' \f$p_{*s}\f$ agree where \f$\lambda_*\f$ is a root of
+ *
+ * \f{align*}{
+ *   (F_E^\mathrm{hll} + c_0) \lambda^2
+ *   - (E'^\mathrm{hll} + F_{S_n}^\mathrm{hll} - c_1) \lambda
+ *   + S_n^\mathrm{hll} + c_0 = 0,
+ * \f}
+ *
+ * with the HLL state and flux of \f$q\f$ between the acoustic speeds. The
+ * contact speed is its root inside the light cone, written as
+ * \f$\lambda_* = 2 m / (\beta + \sqrt{\beta^2 - 4 \alpha m})\f$ with
+ * \f$\alpha = F_E^\mathrm{hll} + c_0\f$,
+ * \f$\beta = E'^\mathrm{hll} + F_{S_n}^\mathrm{hll} - c_1\f$ and
+ * \f$m = S_n^\mathrm{hll} + c_0\f$, so that it does not cancel where
+ * \f$\alpha\f$ is small. The pressure at the contact is the mean of the
+ * values its two sides give. The fan conserves \f$D\f$, \f$S_n\f$ and
+ * \f$E\f$, identical states get their own flux on every ray, and an isolated
+ * contact its own \f$D\f$, \f$S_n\f$ and \f$E\f$. Where \f$B^t = v^t = 0\f$
+ * on both sides, \f$\bar{B} = \bar{F} = 0\f$ and this is the relativistic
+ * HLLC flux of Mignone and Bodo (2005).
+ *
+ * Where the quadratic has no real root, or its root is not finite or not
+ * strictly between \f$\lambda_{sL}\f$ and \f$\lambda_{sR}\f$, nothing is
+ * returned: the star states would not be physical, and a ray of the fan
+ * could take the wrong one. The check does not depend on the ray.
+ *
+ * The other components take the HLL flux between the outer speeds. The
+ * states and fluxes are those of `SpecialRelativisticMhd_detail::StateVector`,
+ * with \f$\tau\f$.
  */
-SpecialRelativisticMhd_detail::StateVector field_aligned_flux(
+std::optional<SpecialRelativisticMhd_detail::StateVector> field_aligned_flux(
     const SpecialRelativisticMhd_detail::PrimitiveState& left,
     const SpecialRelativisticMhd_detail::PrimitiveState& right,
     const SpecialRelativisticMhd_detail::StateVector& left_state,
@@ -476,6 +524,11 @@ struct Result {
  *   that takes the field-aligned branch with the fallback tolerances takes
  *   `field_aligned_flux`, and any other the flux of the HLLD fan, which is
  *   also the flux where a state has no slow speeds.
+ *
+ * A face whose contact speed fails the check of `field_aligned_flux` does not
+ * take the branch at any of the three: it goes on as a face outside the
+ * gates, to the HLLD fan, to the HLL flux where there is no HLLD fan, and to
+ * the HLLD fan's flux where the seven-wave fan failed.
  *
  * `adiabatic_index` is that of the seed of the HLLD fan and of the closure
  * of the seven-wave fan. Nothing is thrown and nothing is allocated; as for

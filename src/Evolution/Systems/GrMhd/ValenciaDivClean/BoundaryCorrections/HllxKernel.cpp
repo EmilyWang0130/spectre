@@ -769,9 +769,9 @@ bool takes_field_aligned_branch(const srmhd::PrimitiveState& left,
       return false;
     }
   }
-  // The reduction to hydrodynamics also needs v^t = 0: with B^t = 0 and
-  // v^t != 0 the energy and normal momentum carry an extra
-  // (B^n)^2 |v^t|^2 / 2, and the mass flux of the branch is not consistent.
+  // The transverse velocity is bounded too: through F(B^t) = B^t v^n -
+  // B^n v^t it drives the rotational waves, which the branch does not
+  // resolve.
   for (const srmhd::PrimitiveState* side : {&left, &right}) {
     const auto& v = side->velocity;
     const double vt2 = v[1] * v[1] + v[2] * v[2];
@@ -790,7 +790,7 @@ bool takes_field_aligned_branch(const srmhd::PrimitiveState& left,
   return alfven_exceeds_sound(left) and alfven_exceeds_sound(right);
 }
 
-srmhd::StateVector field_aligned_flux(
+std::optional<srmhd::StateVector> field_aligned_flux(
     const srmhd::PrimitiveState& left, const srmhd::PrimitiveState& right,
     const srmhd::StateVector& left_state, const srmhd::StateVector& left_flux,
     const srmhd::StateVector& right_state, const srmhd::StateVector& right_flux,
@@ -845,23 +845,50 @@ srmhd::StateVector field_aligned_flux(
     gsl::at(r_left, k) = ss_left * gsl::at(u_left, k) - gsl::at(f_left, k);
     gsl::at(r_right, k) = ss_right * gsl::at(u_right, k) - gsl::at(f_right, k);
   }
+  // The HLL state and flux between the outer speeds. The transverse
+  // components take this flux, and the transverse field and its flux give
+  // Delta*(lambda) = c0 + c1 lambda + c0 lambda^2, which is exactly zero where
+  // B^t = v^t = 0 on both sides.
+  const srmhd::StateVector hll_state = srmhd::hll_state(
+      left_state, left_flux, right_state, right_flux, left_speed, right_speed);
+  const srmhd::StateVector hll_flux = srmhd::hll_flux(
+      left_state, left_flux, right_state, right_flux, left_speed, right_speed);
+  const double field_1 = hll_state[srmhd::first_transverse_field_index];
+  const double field_2 = hll_state[srmhd::second_transverse_field_index];
+  const double field_flux_1 = hll_flux[srmhd::first_transverse_field_index];
+  const double field_flux_2 = hll_flux[srmhd::second_transverse_field_index];
+  const double c0 = -(field_flux_1 * field_1 + field_flux_2 * field_2);
+  const double c1 = field_1 * field_1 + field_2 * field_2 +
+                    field_flux_1 * field_flux_1 + field_flux_2 * field_flux_2;
+
   // The contact speed, the root of the quadratic that lies inside the light
   // cone, written so that it does not cancel where a is small; there it
-  // tends to the root -c / b of the linear equation.
-  const double a = f_hll[2];
-  const double b = -(u_hll[2] + f_hll[1]);
-  const double c = u_hll[1];
-  const double discriminant = std::max(b * b - 4.0 * a * c, 0.0);
+  // tends to the root -c / b of the linear equation. Without a real root
+  // strictly between the acoustic speeds the face does not take the branch;
+  // isfinite comes first, so that no comparison meets a NaN.
+  const double a = f_hll[2] + c0;
+  const double b = -(u_hll[2] + f_hll[1] - c1);
+  const double c = u_hll[1] + c0;
+  const double discriminant = b * b - 4.0 * a * c;
+  if (not std::isfinite(discriminant) or discriminant < 0.0) {
+    return std::nullopt;
+  }
   const double lambda = 2.0 * c / (-b + std::sqrt(discriminant));
+  if (not std::isfinite(lambda) or lambda <= ss_left or lambda >= ss_right) {
+    return std::nullopt;
+  }
+  const double delta_star = c0 + c1 * lambda + c0 * lambda * lambda;
   // The pressure at the contact, the mean of what its two sides give
   const double star_pressure =
-      0.5 * ((r_left[1] - r_left[2] * lambda) / (ss_left * lambda - 1.0) +
-             (r_right[1] - r_right[2] * lambda) / (ss_right * lambda - 1.0));
+      0.5 * ((r_left[1] - r_left[2] * lambda + ss_left * delta_star) /
+                 (ss_left * lambda - 1.0) +
+             (r_right[1] - r_right[2] * lambda + ss_right * delta_star) /
+                 (ss_right * lambda - 1.0));
 
   // The star state of a side from the jump conditions across its acoustic
-  // wave, with the energy flux S_n = (E + p) lambda of the star region, so that
-  // each component divides by the acoustic speed minus the contact speed and
-  // none by the acoustic speed alone, which can vanish.
+  // wave, with the energy flux S_n = (E' + p) lambda - Delta* of the star
+  // region, so that each component divides by the acoustic speed minus the
+  // contact speed and none by the acoustic speed alone, which can vanish.
   std::array<double, 3> u_star{};
   std::array<double, 3> f_star{};
   if (ss_left >= w) {
@@ -870,7 +897,8 @@ srmhd::StateVector field_aligned_flux(
   } else if (lambda >= w) {
     u_star[0] = r_left[0] / (ss_left - lambda);
     u_star[1] = (r_left[1] + star_pressure) / (ss_left - lambda);
-    u_star[2] = (r_left[2] + star_pressure * lambda) / (ss_left - lambda);
+    u_star[2] =
+        (r_left[2] + star_pressure * lambda - delta_star) / (ss_left - lambda);
     for (size_t k = 0; k < 3; ++k) {
       gsl::at(f_star, k) = gsl::at(f_left, k) +
                            ss_left * (gsl::at(u_star, k) - gsl::at(u_left, k));
@@ -878,7 +906,8 @@ srmhd::StateVector field_aligned_flux(
   } else if (ss_right > w) {
     u_star[0] = r_right[0] / (ss_right - lambda);
     u_star[1] = (r_right[1] + star_pressure) / (ss_right - lambda);
-    u_star[2] = (r_right[2] + star_pressure * lambda) / (ss_right - lambda);
+    u_star[2] = (r_right[2] + star_pressure * lambda - delta_star) /
+                (ss_right - lambda);
     for (size_t k = 0; k < 3; ++k) {
       gsl::at(f_star, k) =
           gsl::at(f_right, k) +
@@ -890,10 +919,6 @@ srmhd::StateVector field_aligned_flux(
   }
 
   // The transverse components take the HLL flux between the outer speeds.
-  const srmhd::StateVector hll_state = srmhd::hll_state(
-      left_state, left_flux, right_state, right_flux, left_speed, right_speed);
-  const srmhd::StateVector hll_flux = srmhd::hll_flux(
-      left_state, left_flux, right_state, right_flux, left_speed, right_speed);
   srmhd::StateVector result = srmhd::flux_on_ray(hll_state, hll_flux, w);
   // The magnetic constant restored: the normal momentum flux of the magnetic
   // field is that of the hydrodynamic variables minus (B^n)^2 / 2, and tau
@@ -946,11 +971,15 @@ Result hllx_flux(const gsl::not_null<srmhd::StateVector*> flux,
                               ray_speed);
   };
 
-  // The field-aligned branch
+  // The field-aligned branch. A face whose contact speed fails the check of
+  // field_aligned_flux goes on as one outside the gates, here and below.
   if (takes_field_aligned_branch(left, right, bn, field_aligned_tolerance,
                                  field_aligned_pressure_tolerance)) {
-    *flux = aligned_flux();
-    return {Outcome::FieldAligned, 0};
+    const auto branch_flux = aligned_flux();
+    if (branch_flux.has_value()) {
+      *flux = *branch_flux;
+      return {Outcome::FieldAligned, 0};
+    }
   }
 
   // The HLLD fan, as hlld::hlld_flux finds it
@@ -983,8 +1012,11 @@ Result hllx_flux(const gsl::not_null<srmhd::StateVector*> flux,
     if (takes_field_aligned_branch(left, right, bn,
                                    fallback_field_aligned_tolerance,
                                    fallback_field_aligned_pressure_tolerance)) {
-      *flux = aligned_flux();
-      return {Outcome::FieldAlignedFallback, 0};
+      const auto branch_flux = aligned_flux();
+      if (branch_flux.has_value()) {
+        *flux = *branch_flux;
+        return {Outcome::FieldAlignedFallback, 0};
+      }
     }
     *flux = srmhd::flux_on_ray(hll_state, hll_flux, ray_speed);
     return {Outcome::Hll, 0};
@@ -1053,8 +1085,11 @@ Result hllx_flux(const gsl::not_null<srmhd::StateVector*> flux,
   if (takes_field_aligned_branch(left, right, bn,
                                  fallback_field_aligned_tolerance,
                                  fallback_field_aligned_pressure_tolerance)) {
-    *flux = aligned_flux();
-    return {Outcome::FieldAlignedFallback, newton_steps};
+    const auto branch_flux = aligned_flux();
+    if (branch_flux.has_value()) {
+      *flux = *branch_flux;
+      return {Outcome::FieldAlignedFallback, newton_steps};
+    }
   }
   *flux = five_wave_flux;
   return {Outcome::FiveWave, newton_steps};
