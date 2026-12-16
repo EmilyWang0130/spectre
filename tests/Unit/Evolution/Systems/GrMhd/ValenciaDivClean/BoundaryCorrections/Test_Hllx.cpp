@@ -772,15 +772,10 @@ void test_flat_faces(const gsl::not_null<std::mt19937*> generator) {
 }
 
 // The same state on both sides: the strong-form correction vanishes to
-// round-off, but where the state takes the field-aligned branch with a
-// transverse field and velocity. The largest outside the branch on seeds
-// 1-3560 was 8.7e-13 of the scale; the tolerance is about a hundred times
-// that. In the branch the kernel's flux on a ray misses the state's own in D
-// and tau by opposite amounts (Test_HllxKernel.cpp, check_uniform_flux), on
-// the ray 0 of a face at rest by at most 1.1 D |Delta| / ((E' + p') (1 -
-// (v^n)^2)) with Delta = S_n - (E' + p') v^n, E' + p' = E + F(S_n) - S_n v^n.
-// Random states rarely take the branch: seed 4503 has the only such point
-// that this check found on seeds 1-10 000 with its earlier tolerance of 1e-5.
+// round-off, in the field-aligned branch too (Test_HllxKernel.cpp,
+// check_uniform_flux). The largest on seeds 1-3560 was 8.7e-13 of the scale;
+// the tolerance is about a hundred times that. Random states rarely take the
+// branch: seed 4503 has the only such point found on seeds 1-10 000.
 void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
   const size_t num_points = 5;
   const Hllx correction{1.0e-30, 1.0e-8};
@@ -797,38 +792,7 @@ void test_uniform_state(const gsl::not_null<std::mt19937*> generator) {
       CAPTURE(pt);
       const double scale =
           std::max(1.0, largest_magnitude(normal_fluxes(packaged, pt)));
-      const Values strong_values = values(strong, pt);
-      const std::array<double, 3> n{
-          {get<0>(normal)[pt], get<1>(normal)[pt], get<2>(normal)[pt]}};
-      const auto [first, second] = transverse_pair(n);
-      const srmhd::PrimitiveState state =
-          state_in_frame(side, pt, n, first, second);
-      const double b_n = side.magnetic_field.get(0)[pt] * n[0] +
-                         side.magnetic_field.get(1)[pt] * n[1] +
-                         side.magnetic_field.get(2)[pt] * n[2];
-      if (not hllx::takes_field_aligned_branch(
-              state, state, b_n, hllx::field_aligned_tolerance,
-              hllx::field_aligned_pressure_tolerance)) {
-        CHECK(largest_magnitude(strong_values) <= tolerance * scale);
-        continue;
-      }
-      // D and tau by opposite amounts, the rest to round-off
-      Values rest = strong_values;
-      rest[0] = strong_values[0] + strong_values[2];
-      rest[2] = 0.0;
-      CHECK(largest_magnitude(rest) <= tolerance * scale);
-      srmhd::StateVector u{};
-      srmhd::StateVector f{};
-      srmhd::state_and_flux(make_not_null(&u), make_not_null(&f), state, b_n);
-      constexpr size_t d = srmhd::density_index;
-      constexpr size_t s_n = srmhd::normal_momentum_index;
-      const double v_n = state.velocity[0];
-      const double e_plus_p =
-          u[srmhd::energy_index] + u[d] + f[s_n] - u[s_n] * v_n;
-      const double delta = u[s_n] - e_plus_p * v_n;
-      CHECK(std::abs(strong_values[0]) <=
-            1.1 * u[d] * std::abs(delta) / (e_plus_p * (1.0 - square(v_n))) +
-                tolerance * scale);
+      CHECK(largest_magnitude(values(strong, pt)) <= tolerance * scale);
     }
   }
 }
