@@ -12,6 +12,9 @@ Derived from the papers, not from any implementation:
 * The seven-wave HLLx fan, MUB09's fan with a slow front on each side of the
   contact, as documented with the HLLx kernel (``HllxKernel.hpp``); see
   ``hllx_fan``.
+* The field-aligned branch, MB05's HLLC for the hydrodynamic variables with a
+  star relation that carries the term Delta of MHD; see
+  ``field_aligned_parts``.
 
 Every function here was checked against an implementation of the same
 equations in Mathematica, evaluated at 40 digits on the same double-precision
@@ -729,11 +732,14 @@ def hllx_seed(hlld_fan_at_root):
 
 
 # ------------------------------------------------------- field-aligned branch
+# The branch is taken where the transverse field and velocity are small, not
+# only zero, and the star region's relation carries the term Delta that
+# hydrodynamics lacks. Delta* comes from the HLL state and flux of B^t between
+# the outer speeds.
 def hydro_state_flux(prim, bn):
-    """With B^t = 0 and v_t = 0, (D, S_n, tau - bn^2/2) and their fluxes
-    (F_D, F_{S_n} + bn^2/2, F_tau) are exactly those of relativistic
-    hydrodynamics.
-    """
+    """q = (D, S_n, E') with E' = E - bn^2/2, and its flux
+    (F_D, F(S_n) + bn^2/2, F_E), from the full state (any B^t and v_t).  With
+    B^t = 0 and v_t = 0 they are exactly those of relativistic hydrodynamics."""
     X = prim_to_aux(prim, bn)
     U, F = aux_state(X, bn), aux_flux(X, bn)
     return (
@@ -742,41 +748,104 @@ def hydro_state_flux(prim, bn):
     )
 
 
-def field_aligned_parts(left, right, bn, lam_l, lam_r, lam_sl, lam_sr):
-    """MB05's HLLC between lam_sl and lam_sr for the hydro variables.
+def field_aligned_delta(prim, bn):
+    """Delta = (E' + p') v_n - S_n of a state, with
+    p' = F(S_n) + bn^2/2 - S_n v_n, in its closed form
 
-    Derived from the jump conditions: a star state of side S has
-    m = (E + p_s) lam_s, F_m = m lam_s + p_s, F_E = m, so with
-    R = lam_S q - Fq, p_s = (lam_s R_E - R_m)/(1 - lam_S lam_s); p_sL = p_sR
-    is the quadratic F_E lam^2 - (E + F_m) lam + m = 0 of the HLL state and
-    flux, whose root with |lam| < 1 is 2 m/(a + sqrt(a^2 - 4 F_E m)),
-    a = E + F_m.  The contact pressure is the mean of the two sides' p_s."""
+        Delta = bn^2 v_n |v_t|^2 + bn (1 - v_n^2) (v_t . B^t)
+
+    (derived symbolically): no term in |B^t|^2, and exactly 0 where
+    v_t = 0."""
+    vn, vt1, vt2, bt1, bt2 = prim[4], prim[5], prim[6], prim[7], prim[8]
+    return bn * bn * vn * (vt1 * vt1 + vt2 * vt2) + bn * (1.0 - vn * vn) * (
+        vt1 * bt1 + vt2 * bt2
+    )
+
+
+def field_aligned_parts(left, right, bn, lam_l, lam_r, lam_sl, lam_sr):
+    """The three-wave fan of the field-aligned branch for
+    q = (D, S_n, E'), between the slow speeds lam_sl and lam_sr, derived from
+    the jump conditions (MB05's HLLC when Delta* = 0).
+
+    In each star region F_D = D* lam*, F_E = S*, F_m = S* lam* + p*, and
+    S* = (E'* + p*) lam* - Delta*, with one p* and one Delta* for both sides.
+    Delta* is the Delta of a state (``field_aligned_delta``, which is also
+    Delta = (v_n B^t - F_B).(B^t - v_n F_B), F_B = F(B^t)) with v_n = lam and
+    B^t, F_B replaced by B, F, the HLL state and flux of B^t between the outer
+    speeds:
+
+        Delta*(lam) = (lam B - F).(B - lam F) = c0 + c1 lam + c2 lam^2,
+        c0 = c2 = -F.B,  c1 = |B|^2 + |F|^2,
+
+    used at lam = lam*.  With R = lam_s q - Fq of the side s, the jump
+    conditions give
+
+        p*_s = (R_m - R_E lam* + lam_s Delta*)/(lam_s lam* - 1),
+        D* = R_D/(lam_s - lam*),  S* = (R_m + p*)/(lam_s - lam*),
+        E'* = (R_E + p* lam* - Delta*)/(lam_s - lam*),
+
+    and p*_L = p*_R is the quadratic
+
+        (F_E^hll + c2) lam^2 - (E'^hll + F_m^hll - c1) lam
+            + (S_n^hll + c0) = 0
+
+    with the HLL state and flux between the slow speeds; its root with
+    |lam| < 1 is 2 m/(a + sqrt(a^2 - 4 A m)), A = F_E^hll + c2,
+    a = E'^hll + F_m^hll - c1, m = S_n^hll + c0.  The contact pressure is the
+    mean of the two sides' p*_s.  Identical states and isolated contacts are
+    exact; where B^t = v_t = 0 on both sides c0 = c1 = c2 = 0 and this is
+    MB05's HLLC, bit for bit.  "delta_L", "delta_R" are the two states' own
+    Delta (closed form), "delta_star" is Delta*(lam*) and "delta_star_coeffs"
+    is (c0, c1, c2).  The returned "U_hll", "F_hll" are the HLL state and flux
+    of all seven components between the outer speeds."""
     qL, FqL = hydro_state_flux(left, bn)
     qR, FqR = hydro_state_flux(right, bn)
+    UL, FL, _ = state_and_flux(left, bn)
+    UR, FR, _ = state_and_flux(right, bn)
+    U_hll = (lam_r * UR - lam_l * UL + FL - FR) / (lam_r - lam_l)
+    F_hll = (lam_r * FL - lam_l * FR + lam_l * lam_r * (UR - UL)) / (
+        lam_r - lam_l
+    )
+    # the HLL state and flux of B^t between the outer speeds
+    B, F = U_hll[5:7], F_hll[5:7]
+    FB = F @ B
+    # Delta*(lam) = c0 + c1 lam + c2 lam^2
+    coeffs = np.array([-FB, B @ B + F @ F, -FB])
+    delta_L = field_aligned_delta(left, bn)
+    delta_R = field_aligned_delta(right, bn)
     q_hll = (lam_sr * qR - lam_sl * qL + FqL - FqR) / (lam_sr - lam_sl)
     Fq_hll = (lam_sr * FqL - lam_sl * FqR + lam_sl * lam_sr * (qR - qL)) / (
         lam_sr - lam_sl
     )
-    a = q_hll[2] + Fq_hll[1]
-    disc = a * a - 4.0 * Fq_hll[2] * q_hll[1]
+    # with c = 0 each of a, A, m is the number without Delta*, bit for bit
+    a = (q_hll[2] + Fq_hll[1]) - coeffs[1]
+    A = Fq_hll[2] + coeffs[2]
+    m = q_hll[1] + coeffs[0]
+    disc = a * a - 4.0 * A * m
     if not disc >= 0.0:
-        return (
-            None  # off field-aligned data the quadratic can have complex roots
-        )
-    lam_star = 2.0 * q_hll[1] / (a + np.sqrt(disc))
+        # no real contact speed (none found inside the branch's conditions)
+        return None
+    lam_star = 2.0 * m / (a + np.sqrt(disc))
+    delta_star = (
+        coeffs[0] + coeffs[1] * lam_star + coeffs[2] * lam_star * lam_star
+    )
     R_L = lam_sl * qL - FqL
     R_R = lam_sr * qR - FqR
-    p_sL = (lam_star * R_L[2] - R_L[1]) / (1.0 - lam_sl * lam_star)
-    p_sR = (lam_star * R_R[2] - R_R[1]) / (1.0 - lam_sr * lam_star)
+    # written as (lam* R_E - R_m - lam_s Delta*)/(1 - lam_s lam*): with
+    # Delta* = 0 it is the form without Delta*, bit for bit
+    p_sL = (lam_star * R_L[2] - R_L[1] - lam_sl * delta_star) / (
+        1.0 - lam_sl * lam_star
+    )
+    p_sR = (lam_star * R_R[2] - R_R[1] - lam_sr * delta_star) / (
+        1.0 - lam_sr * lam_star
+    )
     p_s = 0.5 * (p_sL + p_sR)
-    q_sL = np.array([R_L[0], R_L[1] + p_s, R_L[2] + p_s * lam_star]) / (
-        lam_sl - lam_star
-    )
-    q_sR = np.array([R_R[0], R_R[1] + p_s, R_R[2] + p_s * lam_star]) / (
-        lam_sr - lam_star
-    )
-    UL, FL, _ = state_and_flux(left, bn)
-    UR, FR, _ = state_and_flux(right, bn)
+    q_sL = np.array(
+        [R_L[0], R_L[1] + p_s, R_L[2] + p_s * lam_star - delta_star]
+    ) / (lam_sl - lam_star)
+    q_sR = np.array(
+        [R_R[0], R_R[1] + p_s, R_R[2] + p_s * lam_star - delta_star]
+    ) / (lam_sr - lam_star)
     return {
         "qL": qL,
         "FqL": FqL,
@@ -796,19 +865,19 @@ def field_aligned_parts(left, right, bn, lam_l, lam_r, lam_sl, lam_sr):
         "F_L": FL,
         "U_R": UR,
         "F_R": FR,
-        "U_hll": (lam_r * UR - lam_l * UL + FL - FR) / (lam_r - lam_l),
-        "F_hll": (
-            (lam_r * FL - lam_l * FR + lam_l * lam_r * (UR - UL))
-            / (lam_r - lam_l)
-        ),
+        "U_hll": U_hll,
+        "F_hll": F_hll,
+        "delta_L": delta_L,
+        "delta_R": delta_R,
+        "delta_star": delta_star,
+        "delta_star_coeffs": coeffs,
     }
 
 
 def field_aligned_ray_flux(left, right, bn, lam_l, lam_r, lam_sl, lam_sr, w):
-    """F - w U on the ray w of a field-aligned face (B^t = 0, v_t = 0):
-    (D, S_n, tau) from MB05's HLLC between the slow speeds, (S_t1, S_t2, B^t1,
-    B^t2) from HLL between the outer speeds.
-    """
+    """F - w U on the ray w for the field-aligned branch:
+    (D, S_n, tau) from the three-wave fan of field_aligned_parts between the
+    slow speeds, (S_t1, S_t2, B^t1, B^t2) from HLL between the outer speeds."""
     fa = field_aligned_parts(left, right, bn, lam_l, lam_r, lam_sl, lam_sr)
     if fa is None:
         return None  # no real contact speed
