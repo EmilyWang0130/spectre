@@ -1209,6 +1209,106 @@ void test_field_aligned_faces(const gsl::not_null<std::mt19937*> generator) {
     }
   }
 }
+
+// Faces in the field-aligned branch with a transverse field and velocity on
+// both sides, different on the two, where the branch's Delta* does not
+// vanish: the fluxes of D, tau, S and B change sign under the exchange of the
+// two sides to the last bit. The random faces of test_flat_faces and
+// test_canonical_orientation practically never reach the branch.
+void test_field_aligned_exchange(const gsl::not_null<std::mt19937*> generator) {
+  const size_t num_points = 5;
+  const Hllx correction{1.0e-30, 1.0e-8};
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  size_t points = 0;
+  size_t branch_points = 0;
+  for (size_t which = 0; which < 16; ++which) {
+    CAPTURE(which);
+    const auto normal = some_normal(generator, num_points, which);
+    FaceSide left = random_side(generator, num_points);
+    FaceSide right = random_side(generator, num_points);
+    for (size_t pt = 0; pt < num_points; ++pt) {
+      const std::array<double, 3> n{
+          {get<0>(normal)[pt], get<1>(normal)[pt], get<2>(normal)[pt]}};
+      const auto [first, second] = transverse_pair(n);
+      // v_A^2 >= 0.9 on both sides: (B^n)^2 >= 9 rho h
+      double b_n = 0.0;
+      for (const FaceSide* side : {&left, &right}) {
+        b_n = std::max(
+            b_n, 4.0 * std::sqrt(
+                           get(side->rest_mass_density)[pt] *
+                               (1.0 + get(side->specific_internal_energy)[pt]) +
+                           get(side->pressure)[pt]));
+      }
+      b_n *= unit(*generator) < 0.5 ? -1.0 : 1.0;
+      // the transverse parts up to 0.9 of the gates' limits
+      for (FaceSide* side : {&left, &right}) {
+        const double pressure_limit =
+            std::sqrt(2.0 * hllx::field_aligned_pressure_tolerance *
+                      get(side->pressure)[pt]);
+        const double b_t =
+            0.9 * unit(*generator) *
+            std::min(hllx::field_aligned_tolerance * std::abs(b_n),
+                     pressure_limit);
+        const double v_t =
+            0.9 * unit(*generator) * pressure_limit / std::abs(b_n);
+        const double v_n = 0.3 * (2.0 * unit(*generator) - 1.0);
+        const double b_angle = 2.0 * std::numbers::pi * unit(*generator);
+        const double v_angle = 2.0 * std::numbers::pi * unit(*generator);
+        for (size_t i = 0; i < 3; ++i) {
+          side->spatial_velocity.get(i)[pt] =
+              v_n * gsl::at(n, i) +
+              v_t * (std::cos(v_angle) * gsl::at(first, i) +
+                     std::sin(v_angle) * gsl::at(second, i));
+          side->magnetic_field.get(i)[pt] =
+              b_n * gsl::at(n, i) +
+              b_t * (std::cos(b_angle) * gsl::at(first, i) +
+                     std::sin(b_angle) * gsl::at(second, i));
+        }
+        get(side->divergence_cleaning_field)[pt] = 0.0;
+      }
+    }
+    complete(make_not_null(&left));
+    complete(make_not_null(&right));
+    const Corrections from_left =
+        solve(correction, left, right, normal, dg::Formulation::WeakInertial);
+    const Corrections from_right =
+        solve(correction, right, left, negated(normal),
+              dg::Formulation::WeakInertial);
+    for (size_t pt = 0; pt < num_points; ++pt) {
+      CAPTURE(pt);
+      const Values a = values(from_left, pt);
+      const Values b = values(from_right, pt);
+      CHECK(largest_magnitude(a) > 0.0);
+      for (const size_t k : {0_st, 2_st, 3_st, 4_st, 5_st, 6_st, 7_st, 8_st}) {
+        CAPTURE(k);
+        CHECK(gsl::at(a, k) == -gsl::at(b, k));
+      }
+      // the kernel in a frame of the test's own takes the branch
+      const std::array<double, 3> n{
+          {get<0>(normal)[pt], get<1>(normal)[pt], get<2>(normal)[pt]}};
+      const auto [first, second] = transverse_pair(n);
+      double b_n = 0.0;
+      for (size_t i = 0; i < 3; ++i) {
+        b_n += left.magnetic_field.get(i)[pt] * gsl::at(n, i);
+      }
+      srmhd::StateVector flux{};
+      hllx::Result result{};
+      {
+        const ScopedFpeState disable_fpes(false);
+        result = hllx::hllx_flux(make_not_null(&flux),
+                                 state_in_frame(left, pt, n, first, second),
+                                 state_in_frame(right, pt, n, first, second),
+                                 b_n, adiabatic_index, 0.0);
+      }
+      ++points;
+      if (result.outcome == hllx::Outcome::FieldAligned) {
+        ++branch_points;
+      }
+    }
+  }
+  CAPTURE(branch_points);
+  CHECK(branch_points == points);
+}
 }  // namespace
 
 SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllx",
@@ -1270,4 +1370,6 @@ SPECTRE_TEST_CASE("Unit.GrMhd.ValenciaDivClean.BoundaryCorrections.Hllx",
   CHECK_FALSE(Hllx{1.0e-30, 1.0e-8} != Hllx{1.0e-30, 1.0e-8});
   CHECK(Hllx{1.0e-30, 1.0e-8} != Hllx{2.0e-30, 1.0e-8});
   CHECK(Hllx{1.0e-30, 1.0e-8} != Hllx{1.0e-30, 2.0e-8});
+
+  test_field_aligned_exchange(make_not_null(&gen));
 }
