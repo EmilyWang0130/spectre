@@ -1070,6 +1070,13 @@ constexpr double seven_wave_state_tolerance = 2.1e-9;
 constexpr double seven_wave_residual_tolerance = 3.0e-9;
 constexpr double seven_wave_flux_tolerance = 1.0e-11;
 constexpr double field_aligned_flux_tolerance = 8.7e-12;
+// Of the field-aligned flux with a transverse field and velocity, of its jump
+// conditions, and of the field-aligned flux on five faces evaluated at 30
+// digits: a hundred times the largest differences found on seeds 1-3560, in
+// five builds.
+constexpr double field_aligned_transverse_tolerance = 8.4e-14;
+constexpr double field_aligned_jump_tolerance = 1.3e-14;
+constexpr double field_aligned_exact_tolerance = 3.0e-14;
 constexpr double seed_tolerance = 1.4e-13;
 constexpr double slow_speed_tolerance = 2.6e-12;
 // `hllx_flux` builds the seven-wave problem itself. Where that rounds
@@ -1842,6 +1849,537 @@ void test_reference_field_aligned(
   CHECK(rays_compared >= 60);
 }
 
+// The outer speeds of a face as `hllx_flux` takes them, then the acoustic
+// speeds as the documentation of `field_aligned_flux` gives them.
+std::array<double, 4> field_aligned_speeds(const Face& face) {
+  const auto left_bounds =
+      srmhd::fast_speed_bounds(face.left, face.normal_magnetic_field);
+  const auto right_bounds =
+      srmhd::fast_speed_bounds(face.right, face.normal_magnetic_field);
+  REQUIRE(left_bounds.has_value());
+  REQUIRE(right_bounds.has_value());
+  const auto acoustic = [](const srmhd::PrimitiveState& state,
+                           const double sign) {
+    const double v = state.velocity[0];
+    const double c_s = std::sqrt(state.sound_speed_squared);
+    return (v + sign * c_s) / (1.0 + sign * v * c_s);
+  };
+  return {{std::min((*left_bounds)[0], (*right_bounds)[0]),
+           std::max((*left_bounds)[1], (*right_bounds)[1]),
+           std::min(acoustic(face.left, -1.0), acoustic(face.right, -1.0)),
+           std::max(acoustic(face.left, 1.0), acoustic(face.right, 1.0))}};
+}
+
+// `field_aligned_flux` of a face on a ray, with the face's own states.
+std::optional<srmhd::StateVector> branch_flux(const Face& face,
+                                              const double left_speed,
+                                              const double right_speed,
+                                              const double ray_speed) {
+  srmhd::StateVector left_state{};
+  srmhd::StateVector left_flux{};
+  srmhd::StateVector right_state{};
+  srmhd::StateVector right_flux{};
+  srmhd::state_and_flux(make_not_null(&left_state), make_not_null(&left_flux),
+                        face.left, face.normal_magnetic_field);
+  srmhd::state_and_flux(make_not_null(&right_state), make_not_null(&right_flux),
+                        face.right, face.normal_magnetic_field);
+  return hllx::field_aligned_flux(
+      face.left, face.right, left_state, left_flux, right_state, right_flux,
+      left_speed, right_speed, face.normal_magnetic_field, ray_speed);
+}
+
+// A face of two different states with a transverse field and velocity of
+// random directions on both sides, at 0.1 to 0.99 of the limits of the gates
+// with `tolerance` and `pressure_tolerance`: rho 0.5-1.5, p = rho T with T
+// 0.1-0.5, |v^n| < 0.3, Gamma 5/3, and (B^n)^2 between 1.05 and 3.05 times
+// the larger of the two sides' rho h c_s^2 / (1 - c_s^2), so that v_A > c_s
+// on both.
+Face transverse_face(const gsl::not_null<std::mt19937*> generator,
+                     const double tolerance, const double pressure_tolerance) {
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  const double adiabatic_index = 5.0 / 3.0;
+  const auto side = [&generator, &unit, &adiabatic_index]() {
+    const double rho = 0.5 + unit(*generator);
+    return ideal_gas_state(rho, rho * (0.1 + 0.4 * unit(*generator)),
+                           {{0.3 * (2.0 * unit(*generator) - 1.0), 0.0, 0.0}},
+                           {{0.0, 0.0}}, adiabatic_index);
+  };
+  Face face{side(), side(), 0.0, adiabatic_index};
+  const auto needed = [](const srmhd::PrimitiveState& state) {
+    const double rho_h =
+        state.rest_mass_density * (1.0 + state.specific_internal_energy) +
+        state.pressure;
+    return rho_h * state.sound_speed_squared /
+           (1.0 - state.sound_speed_squared);
+  };
+  const double b_n = (unit(*generator) < 0.5 ? -1.0 : 1.0) *
+                     std::sqrt((1.05 + 2.0 * unit(*generator)) *
+                               std::max(needed(face.left), needed(face.right)));
+  face.normal_magnetic_field = b_n;
+  for (srmhd::PrimitiveState* state : {&face.left, &face.right}) {
+    const double pressure_limit =
+        std::sqrt(2.0 * pressure_tolerance * state->pressure);
+    const double b_t = (0.1 + 0.89 * unit(*generator)) *
+                       std::min(tolerance * std::abs(b_n), pressure_limit);
+    const double v_t =
+        (0.1 + 0.89 * unit(*generator)) * pressure_limit / std::abs(b_n);
+    const double b_angle = 2.0 * std::numbers::pi * unit(*generator);
+    const double v_angle = 2.0 * std::numbers::pi * unit(*generator);
+    state->transverse_magnetic_field = {
+        {b_t * std::cos(b_angle), b_t * std::sin(b_angle)}};
+    state->velocity[1] = v_t * std::cos(v_angle);
+    state->velocity[2] = v_t * std::sin(v_angle);
+  }
+  return face;
+}
+
+// The jump conditions of D, S_n and tau across the two acoustic waves and the
+// contact of a field-aligned fan, from its F - w U alone. In each of the four
+// regions between (lambda_L, lambda_sL, lambda*, lambda_sR, lambda_R) the
+// flux on a ray w is F_k - w U_k, so two rays in it, a quarter and three
+// quarters across (`rays`, in that order), give U_k and F_k; across a wave of
+// speed s, F_{k+1} - F_k = s (U_{k+1} - U_k). Round-off in U_k grows as one
+// over the distance between the two rays, and so does the tolerance.
+void check_field_aligned_jumps(const std::array<srmhd::StateVector, 8>& fluxes,
+                               const std::vector<double>& rays,
+                               const std::array<double, 3>& wave_speeds,
+                               const double scale) {
+  constexpr std::array<size_t, 3> components{{srmhd::density_index,
+                                              srmhd::normal_momentum_index,
+                                              srmhd::energy_index}};
+  std::array<std::array<double, 3>, 4> u{};
+  std::array<std::array<double, 3>, 4> f{};
+  std::array<double, 4> separation{};
+  for (size_t k = 0; k < 4; ++k) {
+    const double w1 = rays[2 * k];
+    const double w2 = rays[2 * k + 1];
+    gsl::at(separation, k) = w2 - w1;
+    for (size_t c = 0; c < 3; ++c) {
+      const double g1 = gsl::at(gsl::at(fluxes, 2 * k), gsl::at(components, c));
+      const double g2 =
+          gsl::at(gsl::at(fluxes, 2 * k + 1), gsl::at(components, c));
+      gsl::at(gsl::at(u, k), c) = (g1 - g2) / (w2 - w1);
+      gsl::at(gsl::at(f, k), c) = g1 + w1 * gsl::at(gsl::at(u, k), c);
+    }
+  }
+  for (size_t k = 0; k < 3; ++k) {
+    CAPTURE(k);
+    const double s = gsl::at(wave_speeds, k);
+    const Approx jump_approx =
+        Approx::custom()
+            .epsilon(field_aligned_jump_tolerance)
+            .scale(scale * (1.0 + 1.0 / gsl::at(separation, k) +
+                            1.0 / gsl::at(separation, k + 1)));
+    for (size_t c = 0; c < 3; ++c) {
+      CAPTURE(c);
+      CHECK(
+          gsl::at(gsl::at(f, k + 1), c) - gsl::at(gsl::at(f, k), c) -
+              s * (gsl::at(gsl::at(u, k + 1), c) - gsl::at(gsl::at(u, k), c)) ==
+          jump_approx(0.0));
+    }
+  }
+}
+
+// The field-aligned branch with a transverse field and velocity on both
+// sides against the reference, on two rays in each region between the outer
+// speeds, the acoustic speeds and the reference's contact speed: on faces
+// inside the gates, where `hllx_flux` takes the branch, and on faces that
+// only the fallback gates admit (B^t up to 5 % of B^n), through
+// `field_aligned_flux` itself. Faces whose reference contact speed is not
+// strictly between the acoustic speeds would not be compared; on these
+// ranges there are none. On each face the fan conserves D, S_n and E: the
+// jump conditions across its three waves (check_field_aligned_jumps).
+void test_reference_field_aligned_transverse(
+    const gsl::not_null<std::mt19937*> generator) {
+  INFO("faces with a transverse field and velocity");
+  size_t rays_compared = 0;
+  size_t fallback_faces = 0;
+  size_t outside_fan = 0;
+  for (size_t sample = 0; sample < 40; ++sample) {
+    const bool fallback = sample % 2 == 1;
+    const Face face = transverse_face(
+        generator,
+        fallback ? hllx::fallback_field_aligned_tolerance
+                 : hllx::field_aligned_tolerance,
+        fallback ? hllx::fallback_field_aligned_pressure_tolerance
+                 : hllx::field_aligned_pressure_tolerance);
+    const double b_n = face.normal_magnetic_field;
+    INFO("face " << describe(face));
+    const bool inside_gates = hllx::takes_field_aligned_branch(
+        face.left, face.right, b_n, hllx::field_aligned_tolerance,
+        hllx::field_aligned_pressure_tolerance);
+    if (fallback) {
+      REQUIRE(hllx::takes_field_aligned_branch(
+          face.left, face.right, b_n, hllx::fallback_field_aligned_tolerance,
+          hllx::fallback_field_aligned_pressure_tolerance));
+      if (inside_gates) {
+        continue;
+      }
+      ++fallback_faces;
+    } else {
+      REQUIRE(inside_gates);
+    }
+    const auto [left_speed, right_speed, left_acoustic_speed,
+                right_acoustic_speed] = field_aligned_speeds(face);
+    // the reference's contact speed, then its flux on each of `rays`
+    const auto call_reference = [&](const std::vector<double>& rays) {
+      auto values = pypp::call<std::vector<double>>(
+          "KernelReference", "field_aligned_fluxes", reference_state(face.left),
+          reference_state(face.right), b_n, left_speed, right_speed,
+          left_acoustic_speed, right_acoustic_speed, rays);
+      REQUIRE(values.size() == 1 + srmhd::number_of_components * rays.size());
+      return values;
+    };
+    const double contact_speed = call_reference({})[0];
+    REQUIRE(std::isfinite(contact_speed));
+    if (contact_speed <= left_acoustic_speed or
+        contact_speed >= right_acoustic_speed) {
+      ++outside_fan;
+      continue;
+    }
+    const std::array<double, 5> wave_speeds{
+        {left_speed, left_acoustic_speed, contact_speed, right_acoustic_speed,
+         right_speed}};
+    std::vector<double> rays{};
+    for (size_t k = 0; k < 4; ++k) {
+      for (const double fraction : {0.25, 0.75}) {
+        rays.push_back(
+            gsl::at(wave_speeds, k) +
+            fraction * (gsl::at(wave_speeds, k + 1) - gsl::at(wave_speeds, k)));
+      }
+    }
+    const auto expected = call_reference(rays);
+    const double scale = face_scale(face);
+    const Approx flux_approx = Approx::custom()
+                                   .epsilon(field_aligned_transverse_tolerance)
+                                   .scale(scale);
+    std::array<srmhd::StateVector, 8> fluxes{};
+    for (size_t ray = 0; ray < rays.size(); ++ray) {
+      const double ray_speed = rays[ray];
+      CAPTURE(ray_speed);
+      const auto flux = branch_flux(face, left_speed, right_speed, ray_speed);
+      REQUIRE(flux.has_value());
+      gsl::at(fluxes, ray) = *flux;
+      ++rays_compared;
+      const size_t offset = 1 + srmhd::number_of_components * ray;
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CAPTURE(i);
+        CHECK(gsl::at(*flux, i) == flux_approx(expected[offset + i]));
+      }
+    }
+    if (inside_gates) {
+      srmhd::StateVector flux{};
+      CHECK(hllx::hllx_flux(make_not_null(&flux), face.left, face.right, b_n,
+                            face.adiabatic_index, rays[2])
+                .outcome == hllx::Outcome::FieldAligned);
+    }
+    check_field_aligned_jumps(
+        fluxes, rays,
+        {{left_acoustic_speed, contact_speed, right_acoustic_speed}}, scale);
+  }
+  CAPTURE(fallback_faces);
+  CHECK(outside_fan == 0);
+  CHECK(fallback_faces >= 5);
+  // eight rays on each of at least 25 faces
+  CHECK(rays_compared >= 200);
+}
+
+// The check of the contact speed: two faces inside the gates, from a set of
+// extreme faces with B^t and v^t at the gates' limits, on which the contact
+// equation's root lies below the left acoustic speed (in the reference,
+// which evaluates the formulas as written: 0.6005 against 0.6139, and 0.6229
+// against 0.6330). `field_aligned_flux` gives no flux there, and `hllx_flux`
+// goes on as for a face outside the gates: these find no HLLD fan, and take
+// the HLL flux.
+void test_field_aligned_check() {
+  INFO("faces whose contact speed is outside the acoustic fan");
+  const std::array<Face, 2> faces{
+      {{{0.3548820813939632,
+         0.08752918006572526,
+         0.020708358402954385,
+         0.08487317833536201,
+         {{0.8988300849243088, 0.000330324189765482, -5.422977426255325e-05}},
+         {{0.01697465277361611, 0.011226234027754828}}},
+        {3.765689403612721,
+         42.985184818685994,
+         107.91256998937351,
+         0.657489236269985,
+         {{0.9512373872201121, -0.015889096665455665, -0.018206098020233093}},
+         {{-0.6047417467057958, -0.06243580252965587}}},
+        -60.795625696716094,
+        5.0 / 3.0},
+       {{0.1479893638186283,
+         0.09339679128035584,
+         0.009214487816187382,
+         0.08979638830642106,
+         {{0.9277439808519292, -0.00017733325963967966,
+           -0.0002508094937268381}},
+         {{0.006644708457222771, 0.011837973030619741}}},
+        {2.5397517758457813,
+         31.834316202051816,
+         53.90084073799816,
+         0.6543340496474525,
+         {{0.9536262701288631, -0.023488747359164272, 0.00044802878944898513}},
+         {{0.23954719317608753, 0.3713995807551417}}},
+        44.19507967345209,
+        5.0 / 3.0}}};
+  for (const Face& face : faces) {
+    INFO("face " << describe(face));
+    const double b_n = face.normal_magnetic_field;
+    CHECK(hllx::takes_field_aligned_branch(
+        face.left, face.right, b_n, hllx::field_aligned_tolerance,
+        hllx::field_aligned_pressure_tolerance));
+    const auto [left_speed, right_speed, left_acoustic_speed,
+                right_acoustic_speed] = field_aligned_speeds(face);
+    const double contact_speed = pypp::call<std::vector<double>>(
+        "KernelReference", "field_aligned_fluxes", reference_state(face.left),
+        reference_state(face.right), b_n, left_speed, right_speed,
+        left_acoustic_speed, right_acoustic_speed, std::vector<double>{})[0];
+    CHECK(contact_speed < left_acoustic_speed);
+    srmhd::StateVector left_state{};
+    srmhd::StateVector left_flux{};
+    srmhd::StateVector right_state{};
+    srmhd::StateVector right_flux{};
+    srmhd::state_and_flux(make_not_null(&left_state), make_not_null(&left_flux),
+                          face.left, b_n);
+    srmhd::state_and_flux(make_not_null(&right_state),
+                          make_not_null(&right_flux), face.right, b_n);
+    const srmhd::StateVector hll_state =
+        srmhd::hll_state(left_state, left_flux, right_state, right_flux,
+                         left_speed, right_speed);
+    const srmhd::StateVector hll_flux =
+        srmhd::hll_flux(left_state, left_flux, right_state, right_flux,
+                        left_speed, right_speed);
+    const Approx flux_approx =
+        Approx::custom().epsilon(1.0e-14).scale(face_scale(face));
+    for (const double ray_speed :
+         {left_speed + 0.5 * (left_acoustic_speed - left_speed), 0.0,
+          0.5 * (left_acoustic_speed + right_acoustic_speed),
+          0.5 * (right_acoustic_speed + right_speed)}) {
+      CAPTURE(ray_speed);
+      CHECK_FALSE(
+          branch_flux(face, left_speed, right_speed, ray_speed).has_value());
+      srmhd::StateVector flux{};
+      const auto result =
+          hllx::hllx_flux(make_not_null(&flux), face.left, face.right, b_n,
+                          face.adiabatic_index, ray_speed);
+      CHECK(result.outcome == hllx::Outcome::Hll);
+      const srmhd::StateVector expected =
+          srmhd::flux_on_ray(hll_state, hll_flux, ray_speed);
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CAPTURE(i);
+        CHECK(gsl::at(flux, i) == flux_approx(gsl::at(expected, i)));
+      }
+    }
+  }
+}
+
+// Five faces inside the gates whose field-aligned flux was evaluated at 30
+// digits in Mathematica, independently of the kernel, from the two states and
+// the outer and acoustic speeds below (the kernel's acoustic speeds agree to
+// an ulp): two of identical states, one with transverse parts of random
+// sizes, one with them at the gates' limits, and one with v^t = 0 on both
+// sides but a transverse field. F - w U on five rays each, rounded to double.
+void test_exact_field_aligned_faces() {
+  INFO("field-aligned faces evaluated at 30 digits");
+  struct ExactFace {
+    Face face;
+    std::array<double, 2> outer_speeds;
+    std::array<double, 2> acoustic_speeds;
+    std::array<double, 5> rays;
+    std::array<srmhd::StateVector, 5> fluxes;
+  };
+  const std::array<ExactFace, 5> exact_faces{
+      {// fa-identical-base
+       {{{1.200818468413328,
+          0.27655592636082726,
+          0.22139564261549183,
+          0.21033525874308007,
+          {{-0.10891420751916354, 0.02274272126081628, -0.06906285993555072}},
+          {{0.0010203249546243062, 0.009094576122747436}}},
+         {1.200818468413328,
+          0.27655592636082726,
+          0.22139564261549183,
+          0.21033525874308007,
+          {{-0.10891420751916354, 0.02274272126081628, -0.06906285993555072}},
+          {{0.0010203249546243062, 0.009094576122747436}}},
+         -0.9151632533760392,
+         5.0 / 3.0},
+        {{-0.7350502692365293, 0.6174849509209933}},
+        {{-0.5405372754759881, 0.368095604003073}},
+        {{-0.6378, -0.3247, 0.0, 0.1296, 0.4928}},
+        {{{{0.6406125829085765, -0.2982254717665871, 0.034470774018835616,
+            -0.09434910328302851, 0.43019998926645525, 0.02135293815188749,
+            -0.05839379948611574}},
+          {{0.26137040518276256, -0.23718175083131146, 0.015828088330311896,
+            -0.03735861821457283, 0.1880637767707607, 0.02103347440859462,
+            -0.061241311270147966}},
+          {{-0.13192226523426634, -0.17387642924816232, -0.003505287725464693,
+            0.021743299708542975, -0.06304330785827797, 0.02070217489582811,
+            -0.06419432013720405}},
+          {{-0.2889001835774968, -0.14860889097536858, -0.011221966311324397,
+            0.045333101257159565, -0.1632696034170196, 0.0205699407817088,
+            -0.06537297720271212}},
+          {{-0.7288259547369206, -0.07779739482815648, -0.032847719879104065,
+            0.11144279201686286, -0.4441507033162092, 0.02019935875818925,
+            -0.06867612725049399}}}}},
+       // fa-identical-hot
+       {{{0.5534550561819908,
+          5.958438159522723,
+          2.1984851508903778,
+          0.6056765360485701,
+          {{-0.5523274282330536, 0.024673850426929687, -0.009939981867628567}},
+          {{0.00966893079291458, 0.07823307311591467}}},
+         {0.5534550561819908,
+          5.958438159522723,
+          2.1984851508903778,
+          0.6056765360485701,
+          {{-0.5523274282330536, 0.024673850426929687, -0.009939981867628567}},
+          {{0.00966893079291458, 0.07823307311591467}}},
+         7.882830687174517,
+         5.0 / 3.0},
+        {{-0.994870636911993, 0.9400207851592653}},
+        {{-0.9305728642696756, 0.39625506384338205}},
+        {{-0.9627, -0.7415, -0.078, 0.0, 0.6681}},
+        {{{{0.27259004707274653, -30.821720146587722, 1.5287887495909664,
+            -0.918566067885756, 31.12126382654592, -0.1905319213204304,
+            0.11045990150791019}},
+          {{0.12565791134820162, -29.75723859182124, 1.1327347566147954,
+            -0.8381199240112839, 22.949091327793543, -0.19267068881182312,
+            0.09315474573466986}},
+          {{-0.3150720708092829, -26.564275157881077, -0.055248174396459404,
+            -0.5968178604456765, -1.5637316962670542, -0.19908602439292195,
+            0.04124710172226048}},
+          {{-0.3668835834065456, -26.188915477628882, -0.19490554985821956,
+            -0.5684507753543165, -4.445420009570334, -0.19984020099476926,
+            0.035144922019219135}},
+          {{-0.8106691163069456, -22.973815447161027, -1.391124685063373,
+            -0.3254757811294753, -29.128188754671893, -0.2063000136575155,
+            -0.017122594129523452}}}}},
+       // fa-uniform-base
+       {{{0.9267104546099031,
+          0.6690397859967391,
+          0.4133374428221003,
+          0.3514677230135102,
+          {{-0.015759739046835187, 0.012021279066344566,
+            -0.007599434494601303}},
+          {{0.009019222588612246, 0.008719154976250743}}},
+         {1.2262378993465075,
+          0.24773974726440484,
+          0.202525244846759,
+          0.19482374401172312,
+          {{-0.19640255241137128, 0.005120380224989768, 0.03442944832790728}},
+          {{-0.0012323108302785006, -3.5898367136288406e-05}}},
+         1.761196395710885,
+         5.0 / 3.0},
+        {{-0.8918855148151456, 0.8613270929005186}},
+        {{-0.6029732231338949, 0.5825300396728317}},
+        {{-0.7474, -0.3173, 0.0, 0.2755, 0.7219}},
+        {{{{0.6781714989228232, -1.1598432445799582, 0.03337537920294671,
+            -0.05815112582545632, 1.6069659322843293, -0.01281203600347941,
+            0.01429653374558416}},
+          {{0.2724308446906881, -1.1370877753886905, 0.01885999748799906,
+            -0.08474420635166303, 0.6642292468597867, -0.011449199798607649,
+            -0.00572711756906687}},
+          {{-0.04930555675482251, -1.1163261286922679, 0.008151486401849584,
+            -0.10436286352665815, -0.02940302422696124, -0.01044378727173992,
+            -0.020499274188780364}},
+          {{-0.48697954383405434, -1.0946419146317865, -0.0011463226250466678,
+            -0.12139702694207305, -0.5911876510956254, -0.009570824299309857,
+            -0.033325398199908846}},
+          {{-1.149149180206174, -1.0210883861210585, -0.016211810645396892,
+            -0.14899793637452755, -1.4825171933961383, -0.008156339105506661,
+            -0.05410790912029997}}}}},
+       // fa-limit-hot
+       {{{1.284287085949034,
+          1.4432232419001034,
+          1.2356753144758679,
+          0.47089755451227566,
+          {{0.53592166686923, 0.0597843622255726, -0.010550164198918842}},
+          {{-0.021773265349240626, 0.014017480769145375}}},
+         {1.356630221072696,
+          1.8411054123219086,
+          1.6651328283576055,
+          0.502806475303799,
+          {{-0.6002353999120845, -0.016565543522064023, -0.06849774857065548}},
+          {{-0.025611108290031017, -0.003825700359163988}}},
+         2.5895266988832777,
+         5.0 / 3.0},
+        {{-0.9684716536556821, 0.9650038536024839}},
+        {{-0.9184241761789018, 0.8935349707162541}},
+        {{-0.9434, -0.5109, 0.0, 0.395, 0.9293}},
+        {{{{2.2561617298494445, 2.7912243986724716, 1.0209693247757967,
+            -0.20051685845625142, 8.883127530369004, -0.18406045522225042,
+            0.05015774497633884}},
+          {{1.108960162781298, 3.473751937779318, 0.888644330058588,
+            0.16024009529925237, 4.139132018219875, -0.12354029209340078,
+            0.08034636988384124}},
+          {{-0.26388438933807584, 4.4349204807327895, 0.7323325617325257,
+            0.5863920667991065, -1.631947097487508, -0.052049537544200115,
+            0.116007337433536}},
+          {{-1.2716519830872872, 5.183773918028895, 0.6114808324532252,
+            0.9158695158937284, -6.202874318251421, 0.0032232125965989903,
+            0.14357845151090814}},
+          {{-2.6044695674252263, 6.315659726733323, 0.448009746493908,
+            1.3615398983019729, -12.283009021348542, 0.0779883528503432,
+            0.18087274581860416}}}}},
+       // fa-vt-zero-base
+       {{{0.7876967764935707,
+          0.6670531817129225,
+          0.3502904273233662,
+          0.3509735246793335,
+          {{-0.5529485878092946, 0.0, 0.0}},
+          {{0.009107714532811343, 0.015905955740192188}}},
+         {0.9050453229592719,
+          0.16853154654485805,
+          0.10168579198101109,
+          0.14619356208389653,
+          {{-0.24666801975225816, -0.0, -0.0}},
+          {{-0.013626763306381514, -0.015016745822107953}}},
+         2.270939152143736,
+         5.0 / 3.0},
+        {{-0.9755172374845011, 0.868349286653219}},
+        {{-0.8627546439522193, 0.14981425534109566}},
+        {{-0.9191, -0.5727, -0.0664, 0.0, 0.5091}},
+        {{{{0.3461485423083603, -2.713345864256399, -0.00808525561664705,
+            -0.014861171994434789, 2.5791917664157307, 0.004195773919438318,
+            0.007028021377069559}},
+          {{0.14646240468919539, -2.566137359558157, 0.0007632930592851525,
+            -0.003956722262348771, 1.5383341406961193, 0.006327197835501633,
+            0.008910923053740617}},
+          {{-0.18511441119398694, -2.4247642284431175, 0.013696376762011693,
+            0.011981276869738842, 0.10717381793674563, 0.00944249786062535,
+            0.011662981711069012}},
+          {{-0.24197803249955468, -2.403629025079678, 0.015392518886959437,
+            0.01407150626411099, -0.07632322297393655, 0.009851061798346494,
+            0.012023907436620277}},
+          {{-0.7058139336529367, -2.2465117913677166, 0.028397126655195823,
+            0.030097647599575745, -1.4882800467701311, 0.012983590423253633,
+            0.01479118585345987}}}}}}};
+  for (const ExactFace& e : exact_faces) {
+    INFO("face " << describe(e.face));
+    const auto speeds = field_aligned_speeds(e.face);
+    const Approx speed_approx = Approx::custom().epsilon(1.0e-15).scale(1.0);
+    CHECK(speeds[2] == speed_approx(e.acoustic_speeds[0]));
+    CHECK(speeds[3] == speed_approx(e.acoustic_speeds[1]));
+    const Approx flux_approx = Approx::custom()
+                                   .epsilon(field_aligned_exact_tolerance)
+                                   .scale(face_scale(e.face));
+    for (size_t ray = 0; ray < e.rays.size(); ++ray) {
+      const double ray_speed = gsl::at(e.rays, ray);
+      CAPTURE(ray_speed);
+      const auto flux =
+          branch_flux(e.face, e.outer_speeds[0], e.outer_speeds[1], ray_speed);
+      REQUIRE(flux.has_value());
+      for (size_t i = 0; i < srmhd::number_of_components; ++i) {
+        CAPTURE(i);
+        CHECK(gsl::at(*flux, i) ==
+              flux_approx(gsl::at(gsl::at(e.fluxes, ray), i)));
+      }
+    }
+  }
+}
+
 // The tests against the reference, with a generator of their own.
 void test_against_reference() {
   const pypp::SetupLocalPythonEnvironment local_python_env{
@@ -1854,6 +2392,9 @@ void test_against_reference() {
     test_reference_seven_wave_family(make_not_null(&generator), family);
   }
   test_reference_field_aligned(make_not_null(&generator));
+  test_reference_field_aligned_transverse(make_not_null(&generator));
+  test_field_aligned_check();
+  test_exact_field_aligned_faces();
 }
 }  // namespace
 
